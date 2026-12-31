@@ -35,6 +35,16 @@ def fix_tempo(onsets, bpm, env, fps, better=0.2):
     return best[1] if best[0] > base[0] + better and pulse(env, fps, best[1]) > pulse(env, fps, base[1]) else bpm
 
 
+def double_time(starts, bpm, offset, fastest=95.0, off=0.05, gap=1.5):
+    """Whether a slow song was counted twice as fast: hardly a note starts between the beats, and
+    they come about two beats apart. Even plain tunes put a tenth of their notes off the beat."""
+    if bpm < fastest or len(starts) < 16:
+        return False
+    beats = (np.sort(np.asarray(starts, float)) - offset) * bpm / 60
+    between = np.abs((beats + 0.5) % 1 - 0.5) > 0.2
+    return bool(between.mean() < off and np.median(np.diff(beats)) >= gap)
+
+
 def bass_accents(y, sr, hop=256):
     """Onset strength of the bottom end (kick drum, bass notes), which marks the beats."""
     import librosa

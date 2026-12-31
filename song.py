@@ -438,7 +438,7 @@ def transcribe(stem: Path, part: str, mono: bool, words=()):
             log(f"GAME unavailable ({e}); using CREPE pitch tracking instead")
             notes, scored = transcribe_vocals(stem), False
         else:
-            notes, scored = transcribe_vocals_ensemble(stem, words), True
+            notes, scored = transcribe_vocals_ensemble(voice_track(stem), words), True
     else:
         notes, scored = transcribe_basic_pitch(stem, part, mono), False
     before = len(notes)
@@ -531,6 +531,28 @@ def tuning_of(stem: Path) -> float:
     return float(f.read_text()) if f.exists() else 0.0
 
 
+def voice_track(stem: Path, leaky=21.0, voiced=5.0, strength=1.5) -> Path:
+    """The vocals to listen to for notes: the separated track itself or, when the band clearly
+    leaks into it (less than `leaky` dB below the voice), a copy with the leak taken out. Below
+    `voiced` dB there's hardly a voice to save. Playback keeps the separated track."""
+    import librosa
+    import soundfile as sf
+    import leak
+
+    band, cleaned = stem.with_name(f"no_{stem.name}"), stem.with_name(f"heard_{stem.name}")
+    if stem.name != "vocals.wav" or not band.exists():
+        return stem
+    if cleaned.exists() and cleaned.stat().st_mtime >= stem.stat().st_mtime:
+        return cleaned
+    (v, sr), (b, _) = (librosa.load(p, sr=44100, mono=True) for p in (stem, band))
+    level = leak.leak_level(v, b, sr)
+    if not voiced <= level < leaky:
+        return stem
+    log(f"The band leaks into the vocals ({level:.0f} dB below them): taking it out first")
+    sf.write(cleaned, leak.remove_leak(v, b, strength), sr)
+    return cleaned
+
+
 def crepe_pitch(stem: Path, hop=0.01):
     """CREPE f0 (Hz, as if in standard tuning) and periodicity (voicing confidence) every `hop`
     seconds."""
@@ -592,7 +614,7 @@ def find_graces(notes, f0, per, hop=0.01, min_slide=0.06, max_slide=0.25, min_de
 def add_graces(sidecar_path: Path):
     """Find scoops for an already-transcribed vocal part (see find_graces) and store them."""
     info = json.loads(sidecar_path.read_text())
-    _, f0, per = crepe_pitch(Path(info["stem"]))
+    _, f0, per = crepe_pitch(voice_track(Path(info["stem"])))
     off = info["audio_offset"]
     notes = [(s + off, e + off, p) for s, e, p, *_ in info["notes"]]
     info["graces"] = [[round(s - off, 4), p] for s, p in find_graces(notes, f0, per).items()]
@@ -1355,7 +1377,7 @@ def recheck_pitches(sidecar_path: Path) -> int:
     info = json.loads(sidecar_path.read_text())
     if info["part"] != "vocals" or not info.get("scored"):
         return 0
-    y, f0, per = crepe_pitch(Path(info["stem"]))
+    y, f0, per = crepe_pitch(voice_track(Path(info["stem"])))
     db = 20 * np.log10(librosa.feature.rms(y=y, frame_length=1024, hop_length=160)[0] + 1e-9)
     off = info["audio_offset"]
     notes = trim_ghosts([[n[0] + off, n[1] + off, *n[2:]] for n in info["notes"]], db)
@@ -3109,7 +3131,7 @@ def settle_repeats(sidecar_path: Path):
     info = json.loads(sidecar_path.read_text())
     if not info.get("sung") or info.get("beats"):   # where the tempo moves, the two clocks differ
         return 0, 0
-    y, _ = librosa.load(info["stem"], sr=16000)
+    y, _ = librosa.load(voice_track(Path(info["stem"])), sr=16000)
     db = 20 * np.log10(librosa.feature.rms(y=y, frame_length=640, hop_length=160)[0] + 1e-9)
     skip = round(info["audio_offset"] / SUNG_HOP)
     db = db[skip:] if skip >= 0 else np.r_[np.full(-skip, -99.0), db]
@@ -3173,7 +3195,7 @@ def regrid(sidecar_path: Path) -> bool:
     if info.get("graces"):
         info["graces"] = [[round(t + d, 4), p] for t, p in info["graces"]]
     if info.get("sung"):
-        _, f0, per = crepe_pitch(stem)
+        _, f0, per = crepe_pitch(voice_track(stem))
         info["sung"] = sung_track(f0, per, offset)
     sidecar_path.write_text(json.dumps(info))
     add_chords(sidecar_path)
@@ -3197,9 +3219,12 @@ def steady_grid(audio: Path, notes, bpm=None, probs=None):
     import chords as btc
     y, sr = librosa.load(str(audio), sr=22050, mono=True)
     env, fps = rhythm.bass_accents(y, sr)
+    asked = bpm
     if not bpm:
         rough_bpm = rhythm.fix_tempo(onsets, rough_bpm, env, fps)
     bpm, offset = fit_grid(onsets, bpm or rough_bpm, search=not bpm)
+    if not asked and rhythm.double_time([n[0] for n in notes], bpm, offset):
+        bpm, offset = fit_grid(onsets, bpm / 2, search=True)
     changes = rhythm.chord_changes(probs, btc.FRAME_S) if probs is not None else []
     offset = rhythm.beat_phase(offset, bpm, beats, env, fps, changes)
     # Bar 1 starts on the grid beat nearest to where the music starts. (Assumes the song
@@ -3282,7 +3307,7 @@ def process(source: str, part="vocals", bpm=None, time_sig=None, poly=False, har
                   for s, e, text in align_words(raw_notes, words, split=False)[1]] if words else [],
     }
     if part == "vocals" and scored:
-        _, f0, per = crepe_pitch(stem)
+        _, f0, per = crepe_pitch(voice_track(stem))
         info["sung"] = sung_track(f0, per, offset)
     (out_dir / f"{part}.json").write_text(json.dumps(info))
     try:

@@ -157,6 +157,8 @@ clipping (YouTube's audio often peaks above full scale once decoded).
     accepted if its sha256 matches the pinned release digest. `game_slicer.py` is copied from GAME (MIT).
     It starts from random noise, so one reading differs from the next (4-9% of pitches): each
     passage is read 5 times and the readings vote. Quiet recordings are brought up to level first.
+  - **Leaks** (`leak.py`): if the band clearly leaks into the separated vocals, that part is taken
+    out before the notes are found. Playback keeps the original separated track.
   - **Repeats** (`repeats.py`): when a chorus or verse comes round again, what most of the other
     times agree on settles unclear notes, such as one held note that's really two, but only
     where the recording supports it.
