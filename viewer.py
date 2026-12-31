@@ -8,6 +8,7 @@ with music21 (correct spelling + key signature) and rendered with Verovio.
 """
 import io
 import json
+import re
 import sys
 import threading
 import warnings
@@ -22,10 +23,10 @@ warnings.filterwarnings("ignore")
 ROOT = Path(__file__).resolve().parent
 OUTPUT = ROOT / "output"
 PORT = 8765
+live_pages = set()   # pages open right now (see Handler.live)
+CODE_VERSION = max(p.stat().st_mtime_ns for p in ROOT.glob("*.py"))
 
 INTERVALS = ["P1", "m2", "M2", "m3", "M3", "P4", "A4", "P5", "m6", "M6", "m7", "M7"]
-# Written range of the alto sax, as MIDI numbers (Bb3 - F#6).
-ALTO_RANGE = (58, 90)
 _render_lock = threading.Lock()  # Verovio toolkits aren't thread-safe
 
 # How the music looks. Music fonts are SMuFL fonts that ship with Verovio; Jazz uses Petaluma,
@@ -168,20 +169,23 @@ def transcribed_events(rel: str, detail: str, mtime: float) -> dict:
     return song.score_events([tuple(n) for n in info["notes"]], info["part"], info["mono"],
                              info["bpm"], info["title"], info["time_sig"], detail,
                              words=info.get("words"), harmony=info.get("harmony"),
-                             graces=info.get("graces"), scored=info.get("scored", False))
+                             graces=info.get("graces"), scored=info.get("scored", False),
+                             chords=info.get("chords"), time_changes=info.get("time_changes"),
+                             sung=info.get("sung"), breaks=info.get("breaks"))
 
 
 def level_events(rel: str, detail: str) -> tuple[dict, bool]:
     """(note list, edited?): the saved edits for this level if there are any, else the
-    transcription's. Harmony added after the edits were saved still shows up."""
+    transcription's. Harmony and chords added after the edits were saved still show up."""
     path = level_file(rel, detail)
     if not path.exists():
         return json.loads(json.dumps(transcribed_events(rel, detail, score_mtime(rel, detail)))), False
     ev = json.loads(path.read_text())
-    if "harmony" not in ev:
+    if "harmony" not in ev or "chords" not in ev:
         fresh = transcribed_events(rel, detail, resolve(rel).with_suffix(".json").stat().st_mtime)
-        if fresh.get("harmony"):
-            ev["harmony"] = fresh["harmony"]
+        for extra in ("harmony", "chords"):
+            if extra not in ev and fresh.get(extra):
+                ev[extra] = fresh[extra]
     return ev, True
 
 
@@ -238,27 +242,72 @@ def history_version(rel: str, detail: str, version: str) -> dict:
 
 
 @lru_cache(maxsize=16)
-def base_score(rel: str, detail: str, mtime: float, lyrics: bool = False, harmony: bool = False):
+def base_score(rel: str, detail: str, mtime: float, lyrics: bool = False, harmony: bool = False,
+               chords: bool = False, jazz: bool = False, solos: bool = True):
     import song
     from music21 import converter
 
     if not sidecar(rel):
         return converter.parse(str(resolve(rel)))
     # Words always shape the notes (one note per word); `lyrics` only decides if they show.
-    return song.events_score(level_events(rel, detail)[0], lyrics, harmony)
+    return song.events_score(level_events(rel, detail)[0], lyrics, harmony, chords, jazz, solos)
 
 
 @lru_cache(maxsize=64)
 def transposed(rel: str, semitones: int, clef_name: str = "treble", detail: str = "balanced",
                mtime: float = 0, lyrics: bool = False, harmony: bool = False, bars: int = 0,
-               enharmonic: bool = False):
+               enharmonic: bool = False, chords: bool = False, jazz: bool = False, solos: bool = True):
     """Returns (musicxml bytes, info dict) for the score transposed by `semitones`.
 
     `mtime` is only part of the cache key, so a re-transcribed or edited score isn't served stale."""
     import copy
 
-    return present(copy.deepcopy(base_score(rel, detail, mtime, lyrics, harmony)), semitones, clef_name, bars,
+    return present(copy.deepcopy(base_score(rel, detail, mtime, lyrics, harmony, chords, jazz, solos)), semitones,
+                   clef_name, bars,
                    enharmonic)
+
+
+def respell_chords(score):
+    """Spell chord symbols for the key signature they sit under (transposing by an interval
+    can give B#/E or Cb7): notes of the key as the key names them, others sharp in sharp keys
+    and flat in flat keys - except chords borrowed from the minor (bIII, bVI, bVII and bII, like
+    Bb in D major), which are flat in any key unless they're diminished - never B#, E#, Cb, Fb or double accidentals."""
+    from music21 import harmony, key, pitch
+
+    for cs in score.recurse().getElementsByClass(harmony.ChordSymbol):
+        if isinstance(cs, harmony.NoChord) or cs.root() is None:
+            continue
+        ks = cs.getContextByClass(key.KeySignature) or key.KeySignature(0)
+        names = {p.pitchClass: p.name for p in ks.asKey("major").getScale().getPitches()}
+
+        tonic = ks.asKey("major").tonic.pitchClass
+
+        def spell(p, borrowed=False):
+            name = names.get(p.pitchClass)
+            if name is None and borrowed:
+                flat = pitch.Pitch(p.pitchClass)
+                name = flat.name if flat.accidental and flat.accidental.name == "flat" \
+                    else flat.getEnharmonic().name if flat.accidental and flat.accidental.name == "sharp" else flat.name
+            if name is None:
+                name = pitch.Pitch(p.pitchClass).name
+                q = pitch.Pitch(name)
+                if q.accidental and q.accidental.name in ("sharp", "flat") and (ks.sharps < 0) != (q.accidental.name == "flat"):
+                    name = q.getEnharmonic().name
+            if name in ("B#", "E#", "C-", "F-") or len(name) > 2:
+                name = pitch.Pitch(p.pitchClass).name
+            return pitch.Pitch(name)
+
+        root, bass = cs.root(), cs.bass()
+        new_root = spell(root, (root.pitchClass - tonic) % 12 in (1, 3, 8, 10) and "dim" not in (cs.chordKind or ""))
+        new_bass = spell(bass) if bass is not None and bass.name != root.name else None
+        if new_root.name == root.name and (new_bass is None or new_bass.name == bass.name):
+            continue
+        fresh = harmony.ChordSymbol(root=new_root.name, kind=cs.chordKind,
+                                    bass=new_bass.name if new_bass is not None else None)
+        fresh.chordKindStr, fresh.id, fresh.writeAsChord = cs.chordKindStr, cs.id, cs.writeAsChord
+        if cs.style.color:
+            fresh.style.color = cs.style.color
+        cs.activeSite.replace(cs, fresh)
 
 
 def present(score, semitones: int, clef_name: str = "treble", bars: int = 0, enharmonic: bool = False):
@@ -266,7 +315,7 @@ def present(score, semitones: int, clef_name: str = "treble", bars: int = 0, enh
     The key is spelled with the fewest accidentals (Db major, not C# major), or with
     `enharmonic` its other spelling where there is one (Gb for F#, Cb for B...).
     Returns (musicxml bytes, info dict). Changes `score`."""
-    from music21 import clef, interval, key, layout, stream
+    from music21 import clef, harmony, interval, key, layout, stream
     from music21.musicxml.m21ToXml import GeneralObjectExporter
 
     ks = next(iter(score.recurse().getElementsByClass(key.KeySignature)), key.KeySignature(0))
@@ -290,6 +339,8 @@ def present(score, semitones: int, clef_name: str = "treble", bars: int = 0, enh
                         p.accidental.displayStatus = None
             part.makeAccidentals(inPlace=True, overrideStatus=True)
 
+    respell_chords(score)
+
     # Single-staff parts get the chosen clef; piano-style grand staves keep treble + bass.
     if len(score.parts) == 1:
         new_clef = clef.BassClef if clef_name == "bass" else clef.TrebleClef
@@ -305,7 +356,10 @@ def present(score, semitones: int, clef_name: str = "treble", bars: int = 0, enh
                 if i and i % bars == 0:
                     m.insert(0, layout.SystemLayout(isNew=True))
 
-    pitches = [p.midi for p in score.pitches]
+    # The notes to play: not the ones inside chord symbols, and a tied note once.
+    pitches = [p.midi for n in score.recurse().notes
+               if not isinstance(n, harmony.Harmony) and not (n.tie and n.tie.type != "start")
+               for p in n.pitches]
     new_ks = next(iter(score.recurse().getElementsByClass(key.KeySignature)), key.KeySignature(0))
     info = {
         "semitones": semitones,
@@ -316,8 +370,7 @@ def present(score, semitones: int, clef_name: str = "treble", bars: int = 0, enh
         "altSharps": sharps[alt.name] if alt else None,
         "low": midi_name(min(pitches)) if pitches else "",
         "high": midi_name(max(pitches)) if pitches else "",
-        "belowAlto": sum(p < ALTO_RANGE[0] for p in pitches),
-        "aboveAlto": sum(p > ALTO_RANGE[1] for p in pitches),
+        "pitches": pitches,   # as written, for the viewer's range warning
         "bpm": score_bpm(score),
         # MusicXML <transpose>: from the written notes to how they sound.
         "transpose": transpose_element(iv) if iv.semitones else None,
@@ -348,12 +401,12 @@ def musicxml_export(xml: bytes, info: dict) -> bytes:
     return "<part id=".join(out).encode()
 
 
-def midi_export(rel: str, detail: str, harmony: bool) -> bytes:
+def midi_export(rel: str, detail: str, harmony: bool, solos: bool = True) -> bytes:
     """The score at concert pitch, at the song's tempo, as a MIDI file."""
     import copy
     from music21 import midi, tempo
 
-    score = copy.deepcopy(base_score(rel, detail, score_mtime(rel, detail), False, harmony))
+    score = copy.deepcopy(base_score(rel, detail, score_mtime(rel, detail), False, harmony, solos=solos))
     bpm = (sidecar(rel) or {}).get("bpm") or score_bpm(score)
     for part in score.parts:
         part.insert(0, tempo.MetronomeMark(number=round(bpm, 2)))
@@ -444,10 +497,15 @@ def render_svgs(xml: bytes, screen: bool, timing: bool = False, bars: int = 0, s
         svgs = [tk.renderToSVG(i) for i in range(1, tk.getPageCount() + 1)]
         if bars:
             svgs = equal_bars(svgs, bars, (width - 2 * MARGIN_X) * 10)
+        svgs = [clear_glissandos(svg, tk.getMEI()) for svg in svgs]
         if look["text"]:   # Verovio lays text out in Times; draw it in the style's handwriting
             svgs = [s.replace('font-family="Times, serif"', f'font-family="\'{look["text"][0]}\', Times, serif"')
                     for s in svgs]
         svgs = [align_lyrics(svg, look["text"] and look["text"][1]) for svg in svgs]
+        harms = [(re.search(r'\bid="(c-\d+)"', h).group(1), (re.search(r'\bcolor="([^"]+)"', h) or [None, ""])[1],
+                  ">none</kind>" in h)
+                 for h in re.findall(r"<harmony\b.*?</harmony>", xml.decode(), re.S) if re.match(r'<harmony[^>]*id="c-', h)]
+        svgs = style_chords(svgs, harms, look)
         if look.get("hand"):
             svgs = [pennify(svg, screen) for svg in svgs]
         if not timing:
@@ -834,6 +892,118 @@ def pennify(svg: str, screen: bool = True, variants: int = 4) -> str:
             el = parent.get(el)
         return False
 
+    # ---- glyphs -> several hand-warped copies each (noteheads: see below)
+    head_map = {}   # note -> [(head y, map an old point near the head to where it is now)]
+    defs = root.find(q("defs"))
+    centre = {}   # glyph id -> the middle of its outline, in glyph units
+    if defs is not None:
+        for glyph in list(defs):
+            gid, path = glyph.get("id"), glyph.find(q("path"))
+            if not gid or path is None:
+                continue
+            segs = _absolute_path(path.get("d", ""))
+            xs = [p[i] for _, p in segs for i in range(0, len(p), 2)]
+            ys = [p[i] for _, p in segs for i in range(1, len(p), 2)]
+            if xs:
+                centre[gid] = ((min(xs) + max(xs)) / 2, -(min(ys) + max(ys)) / 2)   # paths are drawn flipped
+            for k in range(1, variants):
+                r = rng("glyph", gid.split("-")[0], k)
+                wx, wy = wave(r, 260), wave(r, 260)
+                d = []
+                for cmd, pts in segs:
+                    moved = []
+                    for i in range(0, len(pts), 2):
+                        x, y = pts[i], pts[i + 1]   # a smooth wobble of the outline, plus grit
+                        moved += [x + 12 * wx(y + 400) + r.uniform(-4, 4), y + 12 * wy(x + 900) + r.uniform(-4, 4)]
+                    d.append(cmd + " ".join(f"{c:.0f}" for c in moved))
+                copy = ET.SubElement(defs, glyph.tag, dict(glyph.attrib, id=f"{gid}-v{k}"))
+                ET.SubElement(copy, path.tag, dict(path.attrib, d=" ".join(d)))
+        for use in root.iter(q("use")):
+            href = use.get(f"{{{XL}}}href", "")
+            m = re.search(r"translate\((-?[\d.]+), (-?[\d.]+)\)", use.get("transform", ""))
+            if not href.startswith("#") or not m:
+                continue
+            r = rng("use", *map(float, m.groups()))
+            sm = re.search(r"scale\(([\d.]+), ([\d.]+)\)", use.get("transform", ""))
+            if not sm:
+                continue
+            sx, sy = float(sm.group(1)), float(sm.group(2))
+            base_id = href[1:].split("-v")[0]
+            holder = parent.get(use)
+            if holder is not None and cls(holder) == "notehead" and base_id in centre:
+                # A copyist's noteheads are fairly uniform slanted ovals: the same slant and
+                # stretch give or take a little, no warping. Turned about the head's middle, and
+                # the point where its stem joins is recorded so the stem can follow it.
+                X, Y = float(m.group(1)), float(m.group(2))
+                gx, gy = centre[base_id]
+                tilt = r.uniform(-15, -11)
+                sx2, sy2 = sx * r.uniform(1.07, 1.11), sy * r.uniform(0.9, 0.94)
+                T = (X + gx * sx, Y + gy * sy)
+                use.set("transform", f"translate({T[0]:.1f}, {T[1]:.1f}) rotate({tilt:.1f}) "
+                                     f"scale({sx2:.3f}, {sy2:.3f}) translate({-gx:.1f}, {-gy:.1f})")
+                ca, sa = math.cos(math.radians(tilt)), math.sin(math.radians(tilt))
+                def mapper(px, py, X=X, Y=Y, sx=sx, sy=sy, sx2=sx2, sy2=sy2, gx=gx, gy=gy, T=T, ca=ca, sa=sa):
+                    vx, vy = sx2 * ((px - X) / sx - gx), sy2 * ((py - Y) / sy - gy)
+                    return T[0] + vx * ca - vy * sa, T[1] + vx * sa + vy * ca
+                note_el = parent.get(holder)
+                head_map.setdefault(note_el, []).append((Y, mapper))
+                continue
+            k = r.randrange(variants)
+            if k:
+                use.set(f"{{{XL}}}href", f"{href}-v{k}")
+            # a rest is a short pen stroke: it can't be off by much; other glyphs a little
+            rest = holder is not None and cls(holder) in ("rest", "mRest", "multiRest")
+            size = r.uniform(0.98, 1.02) if rest else r.uniform(0.95, 1.06)
+            sx, sy, turn = sx * size, sy * size, f"rotate({r.uniform(-1.5, 1.5) if rest else r.uniform(-3, 3):.1f})"
+            use.set("transform", f"translate({m.group(1)}, {m.group(2)}) {turn} scale({sx:.3f}, {sy:.3f})")
+
+    # ---- time signatures: written digits in the handwriting font, not typeset ones. Each digit
+    # fills its half of the staff (top: top line to middle line; bottom: middle to bottom line).
+    for g in root.iter(q("g")):
+        if cls(g) != "meterSig":
+            continue
+        staff = parent.get(g)
+        while staff is not None and cls(staff) != "staff":
+            staff = parent.get(staff)
+        ys = sorted(float(m.group(2)) for p in (staff.findall(q("path")) if staff is not None else [])
+                    for m in [line_re.match(p.get("d", ""))] if m and abs(float(m.group(2)) - float(m.group(4))) < 1)
+        digits = []
+        for use in g.findall(q("use")):
+            m = re.match(r"#E08([0-9])", use.get(f"{{{XL}}}href", ""))
+            t = re.search(r"translate\((-?[\d.]+), (-?[\d.]+)\)", use.get("transform", ""))
+            if m and t:
+                digits.append((float(t.group(2)), float(t.group(1)), m.group(1), use))
+        if len(ys) < 5 or not digits:
+            continue
+        top, sp = ys[0], (ys[-1] - ys[0]) / 4
+        for i, (_, x, digit, use) in enumerate(sorted(digits, key=lambda d: d[0])):
+            r = rng("meter", x, i)
+            baseline = top + (2 if i == 0 else 4) * sp - 0.1 * sp     # sits just above its line
+            text = ET.SubElement(g, q("text"), {
+                "x": f"{x + r.uniform(-6, 6):.0f}", "y": f"{baseline + r.uniform(-6, 6):.0f}",
+                "font-family": "'Petaluma Script', Times, serif", "font-size": f"{2.5 * sp * r.uniform(0.97, 1.03):.0f}px",
+                "transform": f"rotate({r.uniform(-4, 4):.1f} {x:.0f} {baseline:.0f})"})
+            text.text = digit
+            g.remove(use)
+
+    beam_edges = {}   # beam group -> [(top edge, bottom edge)] as drawn
+
+    def edge_y(edge, x):
+        """The y of a beam edge (points left to right) at x, or None if x is off its ends."""
+        for (xa, ya), (xb, yb) in zip(edge, edge[1:]):
+            if min(xa, xb) - 25 <= x <= max(xa, xb) + 25:
+                return ya + (yb - ya) * min(max((x - xa) / ((xb - xa) or 1), 0), 1)
+        return None
+
+    def shift_x(el):
+        """How far an element was moved sideways by the uneven spacing (its note's translate)."""
+        while el is not None:
+            m = re.match(r"translate\((-?[\d.]+)", el.get("transform", "")) if cls(el) in ("note", "chord", "rest") else None
+            if m:
+                return float(m.group(1))
+            el = parent.get(el)
+        return 0.0
+
     # ---- ruled lines -> ink strokes
     for g in root.iter(q("g")):
         kind = (g.get("class") or "").split(" ")[0]
@@ -874,6 +1044,7 @@ def pennify(svg: str, screen: bool = True, variants: int = 4) -> str:
                            for i in range(n + 1)]
                     el.set("points", " ".join(f"{x:.0f},{y:.0f}" for x, y in top + bot[::-1]))
                     el.set("fill-opacity", f"{r.uniform(0.9, 1):.2f}")
+                    beam_edges.setdefault(g, []).append((top, bot))
                 continue
             m = tag == "path" and line_re.match(el.get("d", ""))
             if not m:
@@ -886,10 +1057,27 @@ def pennify(svg: str, screen: bool = True, variants: int = 4) -> str:
                 d = ink_stroke(x1, y1, x2, y2, w * r.uniform(0.9, 1.1), r, drift=drift_for(y1), step=60,
                                pressure_amt=0.06, rough=0.2)
             elif kind == "stem":
+                heads = [h for up in (parent.get(g),) if up is not None
+                         for n in [up, *[c for c in up.iter(q("g")) if cls(c) == "note"]] for h in head_map.get(n, [])]
+                if heads:   # the stem's notehead end goes where its head's edge moved to
+                    _, follow = min(heads, key=lambda h: abs(h[0] - y1))
+                    x1, y1 = follow(x1, y1)
                 length, beamed = abs(y2 - y1), in_beam(g)
                 # a little off-plumb; a beamed stem only barely, so its tip still meets the beam
                 lean = r.uniform(-4, 4) if beamed else r.choice((-1, 1)) * length * r.uniform(0.015, 0.045)
                 over = r.uniform(5, 30) if beamed and r.random() < 0.6 else 0   # poking past the beam
+                beam = parent.get(g)
+                while beam is not None and cls(beam) != "beam":
+                    beam = parent.get(beam)
+                if beam is not None and beam in beam_edges:
+                    # reach the far edge of the beam as it was actually drawn (bowed, and where
+                    # this stem ended up after the spacing shift), so no stem stops short
+                    ax = x2 + shift_x(g)
+                    up = y2 < y1
+                    edges = [edge_y(t if up else b, ax) for t, b in beam_edges[beam]]
+                    edges = [e for e in edges if e is not None]
+                    if edges:
+                        y2 = min(edges) if up else max(edges)
                 y2 += math.copysign(over, y2 - y1)
                 d = ink_stroke(x1, y1, x2 + lean, y2, w * r.uniform(1.0, 1.3), r, step=30,
                                pressure_amt=0.2, rough=0.3, bow=r.uniform(-1, 1) * length * 0.015)
@@ -911,62 +1099,6 @@ def pennify(svg: str, screen: bool = True, variants: int = 4) -> str:
             el.set("style", "stroke:none")   # Verovio's stylesheet strokes every path
             el.set("fill-opacity", f"{r.uniform(0.8, 1):.2f}")
             el.attrib.pop("stroke-width", None)
-
-    # ---- glyphs -> several hand-warped copies each
-    defs = root.find(q("defs"))
-    centre = {}   # glyph id -> the middle of its outline, in glyph units
-    if defs is not None:
-        for glyph in list(defs):
-            gid, path = glyph.get("id"), glyph.find(q("path"))
-            if not gid or path is None:
-                continue
-            segs = _absolute_path(path.get("d", ""))
-            xs = [p[i] for _, p in segs for i in range(0, len(p), 2)]
-            ys = [p[i] for _, p in segs for i in range(1, len(p), 2)]
-            if xs:
-                centre[gid] = ((min(xs) + max(xs)) / 2, -(min(ys) + max(ys)) / 2)   # paths are drawn flipped
-            for k in range(1, variants):
-                r = rng("glyph", gid.split("-")[0], k)
-                wx, wy = wave(r, 260), wave(r, 260)
-                d = []
-                for cmd, pts in segs:
-                    moved = []
-                    for i in range(0, len(pts), 2):
-                        x, y = pts[i], pts[i + 1]   # a smooth wobble of the outline, plus grit
-                        moved += [x + 12 * wx(y + 400) + r.uniform(-4, 4), y + 12 * wy(x + 900) + r.uniform(-4, 4)]
-                    d.append(cmd + " ".join(f"{c:.0f}" for c in moved))
-                copy = ET.SubElement(defs, glyph.tag, dict(glyph.attrib, id=f"{gid}-v{k}"))
-                ET.SubElement(copy, path.tag, dict(path.attrib, d=" ".join(d)))
-        for use in root.iter(q("use")):
-            href = use.get(f"{{{XL}}}href", "")
-            m = re.search(r"translate\((-?[\d.]+), (-?[\d.]+)\)", use.get("transform", ""))
-            if not href.startswith("#") or not m:
-                continue
-            r = rng("use", *map(float, m.groups()))
-            k = r.randrange(variants)
-            if k:
-                use.set(f"{{{XL}}}href", f"{href}-v{k}")
-            sm = re.search(r"scale\(([\d.]+), ([\d.]+)\)", use.get("transform", ""))
-            if not sm:
-                continue
-            sx, sy = float(sm.group(1)), float(sm.group(2))
-            base_id = href[1:].split("-v")[0]
-            if (parent.get(use) is not None and (parent[use].get("class") or "") == "notehead"
-                    and base_id in centre):
-                # a copyist's notehead: a long, steeply slanted blob, stretched and turned
-                # about its own middle so it stays where the stem meets it
-                gx, gy = centre[base_id]
-                ox, oy = gx * sx, gy * sy
-                tilt = r.uniform(-20, -6)
-                sx2, sy2 = sx * r.uniform(1.04, 1.16), sy * r.uniform(0.86, 0.96)
-                use.set("transform", f"translate({float(m.group(1)) + ox:.0f}, {float(m.group(2)) + oy:.0f}) "
-                                     f"rotate({tilt:.1f}) scale({sx2:.3f}, {sy2:.3f}) translate({-gx:.0f}, {-gy:.0f})")
-                continue
-            else:   # a rest is a short pen stroke: it can't be off by much; other glyphs a little
-                rest = parent.get(use) is not None and (parent[use].get("class") or "").split(" ")[0] in ("rest", "mRest", "multiRest")
-                size = r.uniform(0.98, 1.02) if rest else r.uniform(0.95, 1.06)
-                sx, sy, turn = sx * size, sy * size, f"rotate({r.uniform(-1.5, 1.5) if rest else r.uniform(-3, 3):.1f})"
-            use.set("transform", f"translate({m.group(1)}, {m.group(2)}) {turn} scale({sx:.3f}, {sy:.3f})")
 
     # ---- on screen: photocopy grain. Fine noise pushes every edge pixel about, then a hard
     # alpha cut turns the result into speckled, broken edges like a copied hand-written chart.
@@ -999,6 +1131,137 @@ def _lyric_font(path: Path | None = None):
         if Path(path).exists():
             return ImageFont.truetype(str(path), 1000)
     return None
+
+
+@lru_cache(maxsize=8)
+def _music_glyph(font: str, code: str):
+    """A SMuFL glyph from Verovio's copy of a music font: (path d, advance), in font units
+    (1000 per em, y up)."""
+    import verovio
+
+    data = Path(verovio.__file__).parent / "data"
+    d = re.search(r'\sd="([^"]+)"', (data / font / f"{code}.xml").read_text()).group(1)
+    adv = re.search(rf'c="{code}"[^>]*h-a-x="([\d.]+)"', (data / f"{font}.xml").read_text())
+    return d, float(adv.group(1)) if adv else 250.0
+
+
+# Verovio writes the accidental of a chord's root (and bass) as these music-font characters.
+_HARM_ACC = {"": "♭", "": "♯", "": ""}   # (a root never needs a natural)
+
+
+def style_chords(svgs: list[str], ids: list[tuple[str, str, bool]], look: dict) -> list[str]:
+    """Redraw the chord symbols Verovio placed: root and bass letters in the look's text font
+    with ♭ and ♯ from its music font, the suffix a little smaller, and Δ, ° and ø drawn as
+    shapes (few text fonts have all of them, and the PDF renderer can't borrow glyphs from
+    another font). Gives each one its chord's id and colour (`ids`: ("c-<i>", colour or "",
+    no chord?), in score order; Verovio keeps neither, and writes N.C. as a bare "C")."""
+    import xml.etree.ElementTree as ET
+
+    if not any('class="harm"' in s for s in svgs):
+        return svgs
+    SVG = _SVG_NS
+    ET.register_namespace("", SVG)
+    ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
+    q = lambda tag: f"{{{SVG}}}{tag}"
+    font = _lyric_font(look["text"] and look["text"][1])
+    family = f"'{look['text'][0]}', Times, serif" if look["text"] else "Times, serif"
+    width = lambda s, size: (font.getlength(s) / 1000 if font else 0.55 * len(s)) * size
+    flat, sharp = _music_glyph(look["music"], "E260"), _music_glyph(look["music"], "E262")
+    natural = _music_glyph(look["music"], "E261")
+    jazz = bool(look.get("hand"))
+    out, n = [], 0
+    for svg in svgs:
+        root = ET.fromstring(svg)
+        for g in root.iter(q("g")):
+            if _cls(g) != "harm":
+                continue
+            if n < len(ids):
+                g.set("id", ids[n][0])
+                if ids[n][1]:
+                    g.set("color", ids[n][1])
+            n += 1
+            text = g.find(q("text"))
+            if text is None:
+                continue
+            spans = [t for t in text.iter(q("tspan")) if t.get("font-size", "").endswith("px") and t.text]
+            if not spans:
+                continue
+            size = float(next((t for t in spans if not t.get("font-family")), spans[0]).get("font-size")[:-2])
+            raw = "".join(_HARM_ACC.get(t.text.strip(), t.text) if t.get("font-family") else t.text for t in spans)
+            raw = re.sub(r"[b#](?=\d)", lambda m: "♭" if m.group() == "b" else "♯", raw)
+            if n <= len(ids) and ids[n - 1][2]:
+                raw = "N.C."
+            m = re.fullmatch(r"([A-G][♭♯♮]?)(.*?)(?:/([A-G][♭♯♮]?))?", raw.strip())
+            x, y = float(text.get("x")), float(text.get("y"))
+            for child in list(g):
+                g.remove(child)
+            if jazz:
+                size *= 1.15
+            small = size * (0.92 if jazz else 0.8)
+            ink = 0.075 * size
+
+            def put_text(s, sz, x):
+                if not s:
+                    return x
+                t = ET.SubElement(g, q("text"), {"x": f"{x:.0f}", "y": f"{y:.0f}", "font-family": family,
+                                                  "font-size": f"{sz:.0f}px", "fill": "currentColor"})
+                t.text = s
+                return x + width(s, sz)
+
+            def put_glyph(glyph, sz, x, lift):
+                d, adv = glyph
+                k = sz * 0.9 / 1000
+                ET.SubElement(g, q("path"), {"d": d, "fill": "currentColor", "transform":
+                                             f"translate({x + 0.04 * sz:.0f},{y - lift * sz:.0f}) scale({k:.4f},{-k:.4f})"})
+                return x + adv * k + 0.1 * sz
+
+            def put_shape(ch, sz, x):
+                h = sz * 0.62
+                if ch == "Δ":
+                    w = sz * 0.58
+                    d = f"M{x + 0.06 * sz:.0f} {y:.0f} L{x + 0.06 * sz + w / 2:.0f} {y - h:.0f} L{x + 0.06 * sz + w:.0f} {y:.0f}Z"
+                    adv = w + 0.16 * sz
+                else:   # ° and ø: a raised ring, ø with a stroke through it
+                    r = sz * (0.17 if ch == "°" else 0.21)
+                    cx, cy = x + 0.06 * sz + r, y - h + r * (0.9 if ch == "°" else 1.4)
+                    d = f"M{cx - r:.0f} {cy:.0f} a{r:.0f} {r:.0f} 0 1 0 {2 * r:.0f} 0 a{r:.0f} {r:.0f} 0 1 0 {-2 * r:.0f} 0Z"
+                    if ch == "ø":
+                        d += f" M{cx - 1.35 * r:.0f} {cy + 1.35 * r:.0f} L{cx + 1.35 * r:.0f} {cy - 1.35 * r:.0f}"
+                    adv = 2 * r + 0.16 * sz
+                ET.SubElement(g, q("path"), {"d": d, "fill": "none", "stroke": "currentColor",
+                                             "stroke-width": f"{ink:.0f}", "stroke-linejoin": "round",
+                                             "stroke-linecap": "round"})
+                return x + adv
+
+            def put_run(s, sz, x, root_letters=False):
+                """Text with its accidentals and chord shapes swapped for drawn ones."""
+                buf = ""
+                for ch in s:
+                    if ch in "♭♯♮Δ°ø":
+                        x = put_text(buf, sz, x)
+                        buf = ""
+                        if ch in "♭♯♮":
+                            glyph = {"♭": flat, "♯": sharp, "♮": natural}[ch]
+                            # Root accidentals sit up by the letter's shoulder; ones in the
+                            # suffix (7♭9, m7♭5) are the suffix's size, a little raised.
+                            x = put_glyph(glyph, sz * (1 if root_letters else 1.1), x,
+                                          (0.12 if ch == "♭" else 0.3) + (0 if root_letters else 0.12))
+                        else:
+                            x = put_shape(ch, sz, x)
+                    else:
+                        buf += ch
+                return put_text(buf, sz, x)
+
+            if not m:   # N.C., or something we can't split: as it is
+                put_run(raw, size, x)
+                continue
+            x = put_run(m.group(1), size, x, root_letters=True)
+            x = put_run(m.group(2), small, x)
+            if m.group(3):
+                x = put_text("/", size, x)
+                put_run(m.group(3), size, x, root_letters=True)
+        out.append(ET.tostring(root, encoding="unicode"))
+    return out
 
 
 def align_lyrics(svg: str, font_path: Path | None = None, min_scale=0.7) -> str:
@@ -1055,9 +1318,48 @@ def align_lyrics(svg: str, font_path: Path | None = None, min_scale=0.7) -> str:
     return ET.tostring(root, encoding="unicode")
 
 
+def clear_glissandos(svg: str, mei: str) -> str:
+    """Make glissando lines readable. Verovio draws them only in the gap between the two
+    noteheads, which for quick notes is a speck (or runs backwards): those are redrawn from one
+    head to the other, just outside them on the side away from the stem."""
+    if 'class="gliss' not in svg:
+        return svg
+
+    def head(nid):
+        """(centre x, y, is the stem up?) of a note's head on this page."""
+        i = svg.find(f'id="{nid}"')
+        if i < 0:
+            return None
+        part = svg[i:i + 4000]
+        h = re.search(r'class="notehead".*?translate\((-?[\d.]+)[, ]+(-?[\d.]+)\)', part, re.S)
+        st = re.search(r'class="stem".*?d="M ?(-?[\d.]+) (-?[\d.]+) L ?(-?[\d.]+) (-?[\d.]+)', part, re.S)
+        if not h:
+            return None
+        x, y = float(h.group(1)) + 110, float(h.group(2))
+        far = max((float(st.group(2)), float(st.group(4))), key=lambda t: abs(t - y)) if st else y - 1
+        return x, y, far < y
+
+    def redraw(m):
+        g = m.group(0)
+        tag = re.search(rf'<gliss[^>]*xml:id="{m.group(1)}"[^>]*>', mei)
+        if not tag or g.count("<path") != 1:   # split over two lines of music: leave it
+            return g
+        a, b = (head(re.search(rf'{k}="#([^"]+)"', tag.group(0)).group(1)) for k in ("startid", "endid"))
+        if not a or not b or b[0] <= a[0]:
+            return g
+        (x1, y1, up), (x2, y2, _) = a, b
+        if x2 - x1 >= 700:   # room for a line between the heads
+            return g.replace('stroke-width="27"', 'stroke-width="36"')
+        off = 190 if up else -190
+        return re.sub(r'd="[^"]*" stroke-width="\d+"',
+                      f'd="M{x1:.0f} {y1 + off:.0f} L{x2:.0f} {y2 + off:.0f}" stroke-width="36"', g)
+    return re.sub(r'<g id="([^"]+)" class="gliss.*?</g>', redraw, svg, flags=re.S)
+
+
 def slurs_and_ties(tk):
     """From Verovio's MEI (same ids as the SVG): the set of note ids that continue a slur
-    (every slurred note except the first), and a {tie end id: tie start id} map."""
+    (every slurred note except the first), and {tie end id: tie start id} and
+    {glissando start id: end id} maps."""
     import xml.etree.ElementTree as ET
 
     ns = {"m": "http://www.music-encoding.org/ns/mei"}
@@ -1072,14 +1374,15 @@ def slurs_and_ties(tk):
         if a in index and b in index:
             slurred.update(order[index[a] + 1: index[b] + 1])
     ties = {b: a for a, b in map(ends, root.iterfind(".//m:tie", ns))}
-    return slurred, ties
+    glissed = {a: b for a, b in map(ends, root.iterfind(".//m:gliss", ns))}
+    return slurred, ties, glissed
 
 
 def playback_timing(tk):
     """Notes as {id, q (start, quarter notes), dur, pitch (written MIDI), legato} plus
     measure starts. `legato` = slurred from the previous note (played without a new attack)."""
     timemap = tk.renderToTimemap({"includeMeasures": True, "includeRests": False})
-    slurred, ties = slurs_and_ties(tk)
+    slurred, ties, glissed = slurs_and_ties(tk)
     starts, notes, measures = {}, [], []
     for entry in timemap:
         q = entry["qstamp"]
@@ -1104,6 +1407,10 @@ def playback_timing(tk):
             head["dur"] = max(head["dur"], n["q"] + n["dur"] - head["q"])
             head["ids"].append(n["id"])
             n["tied"] = True
+    for a, b in glissed.items():   # slides into the next note's pitch when played
+        if a in by_id and b in by_id:
+            by_id[root_of(a)]["glissTo"] = by_id[b]["pitch"]
+            by_id[b]["legato"] = True
     notes = [n for n in notes if not n.get("tied")]
     end = max((n["q"] + n["dur"] for n in notes), default=0)
     return {"notes": notes, "measures": measures, "totalQ": end}
@@ -1120,7 +1427,8 @@ def audio_path(side: dict, which: str) -> Path | None:
 # FluidR3 General MIDI samples (one mp3 per key, A0-C8), downloaded once into soundfonts/.
 
 SOUNDFONT_URL = "https://gleitz.github.io/midi-js-soundfonts/FluidR3_GM/{}-mp3.js"
-SOUNDS = {"alto_sax", "tenor_sax", "trumpet", "clarinet", "flute", "acoustic_grand_piano"}
+SOUNDS = {"alto_sax", "tenor_sax", "trumpet", "french_horn", "clarinet", "flute",
+          "acoustic_grand_piano"}
 _sound_lock = threading.Lock()
 
 
@@ -1160,11 +1468,14 @@ def render_pdf(xml: bytes, bars: int = 0, style: str = "classic") -> bytes:
 
 
 def encode_audio(wav: Path, fmt: str, codec: list) -> bytes:
-    import subprocess
     import tempfile
+    import song
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / f"mix.{fmt}"
-        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(wav), *codec, str(out)], check=True)
+        result = song.run_ffmpeg(["ffmpeg", "-v", "error", "-y", "-i", str(wav), *codec, str(out)])
+        if result.returncode != 0:
+            raise song.PipelineError(f"Couldn't make the {fmt.upper()} file: "
+                                     f"{result.stderr.decode(errors='replace').strip()[-300:]}")
         return out.read_bytes()
 
 
@@ -1181,21 +1492,21 @@ _job_lock = threading.Lock()
 
 
 def start_job(source: str, part: str, bpm: float | None, harmony_for: str | None = None,
-              split: dict | None = None) -> bool:
-    """Transcribe a new song, add backing-vocal harmony to a score (`harmony_for`), or split a
-    song into parts (`split` = {"model", "vocal_layers"})."""
+              split: dict | None = None, chords_for: str | None = None) -> bool:
+    """Transcribe a new song, add backing-vocal harmony to a score (`harmony_for`), estimate a
+    score's chords (`chords_for`), or split a song into parts (`split` = {"model", "vocal_layers"})."""
     with _job_lock:
         if job.get("state") == "running":
             return False
         job.clear()
-        kind = "harmony" if harmony_for else "split" if split else "song"
+        kind = "harmony" if harmony_for else "chords" if chords_for else "split" if split else "song"
         job.update(state="running", kind=kind, log=[], source=source, part=part, result=None, error=None,
                    model=(split or {}).get("model"))
-    threading.Thread(target=_run_job, args=(source, part, bpm, harmony_for, split), daemon=True).start()
+    threading.Thread(target=_run_job, args=(source, part, bpm, harmony_for, split, chords_for), daemon=True).start()
     return True
 
 
-def _run_job(source, part, bpm, harmony_for=None, split=None):
+def _run_job(source, part, bpm, harmony_for=None, split=None, chords_for=None):
     import song  # imported lazily: song imports this module
 
     song.log_sink = job["log"]
@@ -1206,6 +1517,11 @@ def _run_job(source, part, bpm, harmony_for=None, split=None):
         elif harmony_for:
             song.add_harmony(resolve(harmony_for).with_suffix(".json"))
             job.update(state="done", result=harmony_for)
+        elif chords_for:
+            side = resolve(chords_for).with_suffix(".json")
+            song.add_chords(side)
+            song.save_originals(side)   # the kept originals get the chords too
+            job.update(state="done", result=chords_for)
         else:
             xml = song.process(source, part, bpm)
             job.update(state="done", result=str(xml.relative_to(OUTPUT)))
@@ -1220,6 +1536,27 @@ def _run_job(source, part, bpm, harmony_for=None, split=None):
 
 class Handler(BaseHTTPRequestHandler):
     default_score = ""
+
+    def live(self):
+        """An open connection per page (server-sent events): tells the server a page is open,
+        and the page which run of the server it's talking to."""
+        import time
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        live_pages.add(self)
+        try:
+            self.wfile.write(f"retry: 500\ndata: {CODE_VERSION}\n\n".encode())
+            while True:
+                self.wfile.flush()
+                time.sleep(10)
+                self.wfile.write(b": still here\n\n")
+        except OSError:   # the page was closed
+            pass
+        finally:
+            live_pages.discard(self)
 
     def log_message(self, *args):
         pass
@@ -1247,6 +1584,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(b"", "image/x-icon", 204)
             if url.path == "/api/list":
                 return self.send(json.dumps(list_scores()).encode(), "application/json")
+            if url.path == "/api/live":
+                return self.live()
             if url.path == "/api/job":
                 return self.send(json.dumps(job).encode(), "application/json")
             if url.path == "/api/songs":
@@ -1283,7 +1622,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(json.dumps(history(rel, detail)).encode(), "application/json")
             xml, info = transposed(rel, semis, "bass" if q.get("clef") == "bass" else "treble",
                                    detail, score_mtime(rel, detail), q.get("lyrics") == "1",
-                                   q.get("harmony") == "1", bars, q.get("enh") == "1")
+                                   q.get("harmony") == "1", bars, q.get("enh") == "1",
+                                   q.get("chords") == "1", q.get("style") == "jazz", q.get("solos") != "0")
             if url.path == "/api/render":
                 return self.send_render(rel, detail, xml, info, bars, q.get("style", "classic"))
             if url.path in ("/api/pdf", "/api/export"):
@@ -1294,7 +1634,7 @@ class Handler(BaseHTTPRequestHandler):
                     body, ctype, ext = render_pdf(xml, bars, q.get("style", "classic")), "application/pdf", "pdf"
                 elif fmt == "mid":   # concert pitch: what the score sounds like
                     name = Path(rel).parent.name + f" - {Path(rel).stem} (concert pitch)"
-                    body, ctype, ext = midi_export(rel, detail, q.get("harmony") == "1"), "audio/midi", "mid"
+                    body, ctype, ext = midi_export(rel, detail, q.get("harmony") == "1", q.get("solos") != "0"), "audio/midi", "mid"
                 else:
                     body, ctype, ext = musicxml_export(xml, info), "application/vnd.recordare.musicxml+xml", "musicxml"
                 ascii_name = name.replace("♭", "b").encode("ascii", "ignore").decode()
@@ -1312,13 +1652,17 @@ class Handler(BaseHTTPRequestHandler):
         side = sidecar(rel)
         audio = None
         if side:
-            audio = {"offset": side["audio_offset"],
+            audio = {"offset": side["audio_offset"], "beats": side.get("beats"),
                      "available": [w for w in ("stem", "lead", "harmony", "backing", "mix")
-                                   if audio_path(side, w)]}
+                                   if audio_path(side, w)
+                                   and not (w == "stem" and side["part"] == "melody")]}   # same as the mix
             info = {**info, "bpm": side["bpm"]}   # exact tempo - the subtitle's is rounded
         info["hasLyrics"] = bool(side and side.get("words"))
         info["hasHarmony"] = bool(side and "harmony" in side)
         info["canHarmony"] = bool(side and side["part"] == "vocals" and side["mono"])
+        info["hasSolos"] = bool(side and side.get("breaks"))
+        info["hasChords"] = bool(side and side.get("chords"))
+        info["canChords"] = bool(side and side.get("audio") and Path(side["audio"]).exists())
         info["editable"] = bool(side)
         info["edited"] = bool(side) and level_file(rel, detail).exists()
         body = {"svgs": svgs, **timing, **info, "audio": audio,
@@ -1395,6 +1739,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not start_job(source, "", None, split=split):
                     return self.send(b"Another song is still processing.", "text/plain", 409)
                 return self.send(b"{}", "application/json")
+            if req.get("chords"):
+                if not sidecar(req["chords"]):
+                    return self.send(b"Re-run this song first: it was made before chords were supported.",
+                                     "text/plain", 400)
+                if not start_job("", "", None, chords_for=req["chords"]):
+                    return self.send(b"Another song is still processing.", "text/plain", 409)
+                return self.send(b"{}", "application/json")
             if req.get("harmony"):
                 if not sidecar(req["harmony"]):
                     return self.send(b"Re-run this song first: it was made before harmonies were supported.",
@@ -1428,7 +1779,8 @@ class Handler(BaseHTTPRequestHandler):
                 save_edits(rel, detail, req["events"])
             return self.send(json.dumps({"edited": level_file(rel, detail).exists()}).encode(), "application/json")
         bars = max(0, min(int(req.get("bars") or 0), 12))
-        score = song.events_score(req["events"], bool(req.get("lyrics")), bool(req.get("harmony")))
+        score = song.events_score(req["events"], bool(req.get("lyrics")), bool(req.get("harmony")),
+                                  bool(req.get("chords")), req.get("style") == "jazz", req.get("solos") is not False)
         xml, info = present(score, int(req.get("t", 0)), "bass" if req.get("clef") == "bass" else "treble", bars,
                             bool(req.get("enh")))
         return self.send_render(rel, detail, xml, info, bars, req.get("style", "classic"))
@@ -1437,13 +1789,13 @@ class Handler(BaseHTTPRequestHandler):
 def serve(default: Path | None = None, open_browser=True):
     if default:
         Handler.default_score = str(default.resolve().relative_to(OUTPUT))
-    elif scores := list_scores():
-        Handler.default_score = scores[-1]
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     url = f"http://localhost:{PORT}/"
     print(f"\nSheet music viewer running at {url}  (Ctrl+C to stop)")
     if open_browser:
-        threading.Timer(0.5, webbrowser.open, [url]).start()
+        # After a restart, a page that's already open reconnects by itself (see /api/live):
+        # only open a new one if none does.
+        threading.Timer(2.5, lambda: live_pages or webbrowser.open(url)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -1643,13 +1995,17 @@ PAGE = r"""<!doctype html>
   #editBtn.on { background:var(--select); border-color:var(--select); color:#fff; font-weight:600; }
   .page g.sel, .page g.sel * { fill:var(--select); color:var(--select); }
   body.editing .page rect.measure-hit { cursor:crosshair; }
+  body.editing .page g.harm { cursor:text; }
+  body.editing .page g.harm:hover { fill:var(--select); color:var(--select); }
   body.editing .page rect.measure-hit:hover { fill:var(--select); fill-opacity:.05; }
   #editBar .actions { align-items:center; }
   .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }
   #editState { color:var(--muted); font-size:13px; }
   #editState.dirty { color:var(--brass); font-weight:600; }
   #revertBtn.confirm { color:var(--warn); border-color:var(--warn); }
-  .lyric-input { position:absolute; z-index:5; font:17px/1.2 var(--serif); width:10ch; padding:3px 7px;
+  .chord-input { font-weight:600; }
+  .chord-input.bad { border-color:var(--warn, #b3261e); outline-color:var(--warn, #b3261e); }
+  .lyric-input, .chord-input { position:absolute; z-index:5; font:17px/1.2 var(--serif); width:10ch; padding:3px 7px;
                  border:2px solid var(--select); border-radius:6px; background:var(--paper); color:var(--ink); }
 
   @media (max-width: 760px) {
@@ -1671,7 +2027,7 @@ PAGE = r"""<!doctype html>
   /* ⌘P / File > Print: just the music, each score page on its own sheet, whatever the zoom */
   @page { margin:12mm; }
   @media print {
-    header, #status, #transport, #welcome, #new, #splitView, #sr, .lyric-input { display:none !important; }
+    header, #status, #transport, #welcome, #new, #splitView, #sr, .lyric-input, .chord-input { display:none !important; }
     body, main { background:#fff !important; padding:0 !important; margin:0 !important; overflow:visible !important; display:block !important; }
     .page { width:100% !important; box-shadow:none !important; border-radius:0; padding:0; margin:0;
             break-inside:avoid; break-after:page; }
@@ -1721,6 +2077,7 @@ PAGE = r"""<!doctype html>
         <option value="9">Alto sax E♭</option>
         <option value="14">Tenor sax B♭</option>
         <option value="2">Trumpet, clarinet B♭</option>
+        <option value="7">French horn F</option>
         <option value="custom" hidden></option>
       </select>
     </div>
@@ -1751,6 +2108,14 @@ PAGE = r"""<!doctype html>
         <div class="row" id="harmonyGroup" hidden>
           <span class="label">Harmony</span>
           <button id="harmonyBtn">Add</button>
+        </div>
+        <div class="row" id="solosGroup" hidden>
+          <span class="label">Solos</span>
+          <button id="solosBtn" title="Write out the lead instrument where nobody sings (intro, solo, ending)">On</button>
+        </div>
+        <div class="row" id="chordsGroup" hidden>
+          <span class="label">Chords</span>
+          <button id="chordsBtn">Add</button>
         </div>
         <div class="row" role="group" aria-label="Clef">
           <span class="label">Clef</span>
@@ -1805,7 +2170,9 @@ PAGE = r"""<!doctype html>
       <button data-act="delete" title="Delete the selected notes (Delete)">Delete</button>
       <button data-act="lyric" title="Type the word under the selected note (L or Enter; Tab for the next note)">Word</button>
       <button data-act="slur" title="Slur from the note before, or remove the slur (S)">Slur</button>
+      <button data-act="gliss" title="Glissando: slide from this note to the next, or remove it">Gliss</button>
       <button data-act="grace" title="Add a grace note a step below, or remove it (/ ; ? for a step above)">Grace</button>
+      <button data-act="chord" title="Type the chord symbol at the selected note, as written for your instrument (K; Tab for the next note; empty to remove)">Chord</button>
     </div>
     <div class="group" role="group" aria-label="Bars">
       <span class="label">Bar</span>
@@ -1813,10 +2180,10 @@ PAGE = r"""<!doctype html>
       <button data-act="deleteBar" title="Delete the selected note's bar and everything in it (the last bar if nothing is selected)">Delete</button>
     </div>
     <div class="group">
-      <span class="label">Key</span>
+      <span class="label" id="keyLabel">Key</span>
       <select id="keySel" aria-label="Key, as written for your instrument" title="The key as written for your instrument (what's on the page)"></select>
-      <span class="label">Time</span>
-      <select id="timeSel" aria-label="Time signature">
+      <span class="label" id="timeLabel">Time</span>
+      <select id="timeSel" aria-label="Time signature" title="The time signature (select a note in a later bar to change it from that bar on)">
         <option>2/4</option><option>3/4</option><option>4/4</option><option>5/4</option>
         <option>6/8</option><option>9/8</option><option>12/8</option><option>2/2</option>
       </select>
@@ -1832,6 +2199,7 @@ PAGE = r"""<!doctype html>
     </div>
   </div>
 </header>
+<button id="updated" hidden style="position:fixed; z-index:5; right:16px; top:120px">Updated. Refresh when ready</button>
 <section id="welcome" hidden>
   <div class="intro">
     <div>
@@ -1877,6 +2245,7 @@ PAGE = r"""<!doctype html>
         <option value="guitar">Guitar</option>
         <option value="piano">Piano</option>
         <option value="other">Other (keys, synths, horns)</option>
+        <option value="melody">Main melody (no vocals)</option>
       </select>
       <input type="number" id="bpm" class="song-only" min="30" max="300" placeholder="Tempo (auto)" aria-label="Tempo in BPM (optional)">
       <select id="newModel" class="split-only" aria-label="How many parts">
@@ -1958,6 +2327,8 @@ PAGE = r"""<!doctype html>
       <option value="backing">Backing track</option>
       <option value="mix">Full song</option>
     </select>
+    <input type="range" id="origVol" min="0" max="100" step="5" aria-label="Volume of the original"
+      title="Volume of the original, against the notes" style="width:80px; accent-color:var(--brass)">
   </div>
   <div class="group">
     <span class="label">Sound</span>
@@ -1965,6 +2336,7 @@ PAGE = r"""<!doctype html>
       <option value="alto_sax">Alto sax</option>
       <option value="tenor_sax">Tenor sax</option>
       <option value="trumpet">Trumpet</option>
+      <option value="french_horn">French horn</option>
       <option value="clarinet">Clarinet</option>
       <option value="flute">Flute</option>
       <option value="acoustic_grand_piano">Piano</option>
@@ -1975,21 +2347,28 @@ PAGE = r"""<!doctype html>
 </footer>
 <script>
 const DEFAULT = __DEFAULT__;
-const PRESETS = {0:"Concert C", 9:"Alto sax E♭", 14:"Tenor sax B♭", 2:"Trumpet / clarinet B♭"};
+const PRESETS = {0:"Concert C", 9:"Alto sax E♭", 14:"Tenor sax B♭", 2:"Trumpet / clarinet B♭", 7:"French horn F"};
+// Written ranges (MIDI) to warn about: alto sax B♭3-F♯6, French horn F♯3-C6.
+const RANGES = {9: {name: "alto sax", low: 58, high: 90}, 7: {name: "French horn", low: 54, high: 84}};
 const $ = s => document.querySelector(s);
 const store = { get(k){ try { return localStorage.getItem(k); } catch { return null; } },
                 set(k,v){ try { localStorage.setItem(k,v); } catch {} },
                 del(k){ try { localStorage.removeItem(k); } catch {} } };
 let harmony = store.get("harmony") !== "0";
+let solos = store.get("solos") !== "0";   // instrumental sections written out
+let chords = store.get("chords") !== "0";
 let barsEven = store.get("barsEven") === "1", barsN = +(store.get("barsN") || 4);   // bars per line
 const barsParam = () => barsEven ? barsN : 0;   // shown whenever a song has it, unless turned off
 let look = store.get("style") === "jazz" ? "jazz" : "classic";   // how the music looks
 const enh = () => store.get("enh:" + t) === "1";   // spell this transposition's key the other way
-let file = DEFAULT, t = 9, inst = 9, detail = "balanced", lyrics = store.get("lyrics") === "1", req = 0, clef = store.get("clef") === "bass" ? "bass" : "treble";   // default: alto sax
+// The song you last had open, unless the server was started for a particular one (once).
+const asked = DEFAULT && store.get("asked") !== DEFAULT;
+if (asked) store.set("asked", DEFAULT);
+let file = asked ? DEFAULT : store.get("file") || DEFAULT, t = 9, inst = 9, detail = "balanced", lyrics = store.get("lyrics") === "1", req = 0, clef = store.get("clef") === "bass" ? "bass" : "treble";   // default: alto sax
 
 function label() {
   if (PRESETS[t]) return PRESETS[t];
-  for (const base of [9, 14, 2, 0]) {          // e.g. "Alto Sax E♭ +8va"
+  for (const base of [9, 14, 2, 7, 0]) {          // e.g. "Alto Sax E♭ +8va"
     const d = t - base;
     if (d && d % 12 === 0) {
       const n = Math.abs(d / 12), sign = d > 0 ? "+" : "−";
@@ -2025,8 +2404,8 @@ async function render() {
   if (id !== req) return;
   const r = editor.on
     ? await fetch("/api/render", {method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({f: file, t, clef, detail, lyrics, harmony, bars: barsParam(), style: look, enh: enh(), events: editor.wire()})})
-    : await fetch(`/api/render?f=${encodeURIComponent(file)}&t=${t}&clef=${clef}&detail=${detail}&lyrics=${lyrics ? 1 : 0}&harmony=${harmony ? 1 : 0}&bars=${barsParam()}&style=${look}&enh=${enh() ? 1 : 0}`);
+        body: JSON.stringify({f: file, t, clef, detail, lyrics, harmony, chords, solos, bars: barsParam(), style: look, enh: enh(), events: editor.wire()})})
+    : await fetch(`/api/render?f=${encodeURIComponent(file)}&t=${t}&clef=${clef}&detail=${detail}&lyrics=${lyrics ? 1 : 0}&harmony=${harmony ? 1 : 0}&chords=${chords ? 1 : 0}&solos=${solos ? 1 : 0}&bars=${barsParam()}&style=${look}&enh=${enh() ? 1 : 0}`);
   if (id !== req) return;                       // a newer click superseded this one
   $("#pages").classList.remove("loading");
   if (!r.ok) { $("#pages").innerHTML = `<div id="msg">${await r.text()}</div>`; return; }
@@ -2041,12 +2420,25 @@ async function render() {
   $("#harmonyBtn").textContent = hasHarmony ? (harmony ? "On" : "Off") : "Add";
   $("#harmonyBtn").title = hasHarmony ? "Show the backing vocals' harmony as a second voice"
     : "Separate the backing vocals and add their harmony as a second voice (about a minute)";
+  $("#solosGroup").hidden = !d.hasSolos;
+  $("#solosBtn").classList.toggle("on", solos);
+  $("#solosBtn").textContent = solos ? "On" : "Off";
+  $("#chordsGroup").hidden = !d.hasChords && !d.canChords;
+  hasChords = d.hasChords;
+  $("#chordsBtn").classList.toggle("on", hasChords && chords);
+  $("#chordsBtn").textContent = hasChords ? (chords ? "On" : "Off") : "Add";
+  $("#chordsBtn").title = hasChords ? "Show the estimated chord symbols above the staff"
+    : "Estimate the song's chords and show them above the staff (a few seconds)";
   $("#lyricsBtn").title = d.hasLyrics ? "Show the words under the notes" : "No lyrics for this song (re-run it to add them)";
   $("#editBtn").hidden = !d.editable;
   if (editor.on) editor.drawn(d);
   const warn = [];
-  if (d.belowAlto) warn.push(`${d.belowAlto} notes below alto sax range`);
-  if (d.aboveAlto) warn.push(`${d.aboveAlto} notes above alto sax range`);
+  const range = RANGES[inst];
+  if (range) {
+    const below = d.pitches.filter(p => p < range.low).length, above = d.pitches.filter(p => p > range.high).length;
+    if (below) warn.push(`${below} notes below ${range.name} range`);
+    if (above) warn.push(`${above} notes above ${range.name} range`);
+  }
   $("#status").innerHTML =
     `<span>Showing <b>${label()}</b></span>` +
     `<span>Transposed <b>${d.interval}</b> (${t > 0 ? "+" : ""}${t})</span>` +
@@ -2058,9 +2450,9 @@ async function render() {
       ? `<span>Click a note to select it (<kbd>⇧</kbd>-click for more), or empty staff to add one.
          <kbd>↑</kbd><kbd>↓</kbd> pitch (<kbd>⇧</kbd> octave), <kbd>A</kbd>–<kbd>G</kbd> note name,
          <kbd>+</kbd> add after, <kbd>1</kbd>–<kbd>5</kbd> length, <kbd>.</kbd> dot, <kbd>T</kbd> triplet, <kbd>⌫</kbd> delete,
-         <kbd>L</kbd> word, <kbd>S</kbd> slur, <kbd>/</kbd> grace, <kbd>←</kbd><kbd>→</kbd> next note
+         <kbd>L</kbd> word, <kbd>K</kbd> chord (or click one), <kbd>S</kbd> slur, <kbd>/</kbd> grace, <kbd>←</kbd><kbd>→</kbd> next note
          (<kbd>⌥</kbd> move it), <kbd>⌘Z</kbd> undo</span>`
-      : (detail === "detailed" ? `<span>Grey notes: ones the transcription is unsure of</span>` : "") +
+      : (detail === "detailed" ? `<span>Grey notes and chords: ones the transcription is unsure of</span>` : "") +
         (d.edited ? `<span><b>Edited</b> (the original is kept: Edit, then Revert to original)</span>` : "") +
         (editor.hasDraft() ? `<span class="warn">Unsaved edits: click Edit to finish them</span>` : "") +
         `<span><kbd>←</kbd><kbd>→</kbd> half step <kbd>↑</kbd><kbd>↓</kbd> octave</span>`);
@@ -2077,7 +2469,18 @@ document.querySelectorAll("[data-bars]").forEach(b => b.onclick = () => {   // s
   if (barsEven) barsN = Math.max(1, Math.min(12, barsN + +b.dataset.bars));
   barsEven = true; render();
 });
+let hasChords = false;
+$("#chordsBtn").onclick = async () => {
+  if (hasChords) { chords = !chords; store.set("chords", chords ? "1" : "0"); return render(); }
+  const r = await fetch("/api/job", {method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({chords: file})});
+  if (!r.ok) { $("#new").hidden = false; return showProgress(await r.text(), true); }
+  chords = true; store.set("chords", "1");
+  startedAt = Date.now();
+  poll();
+};
 let hasHarmony = false;
+$("#solosBtn").onclick = () => { solos = !solos; store.set("solos", solos ? "1" : "0"); render(); };
 $("#harmonyBtn").onclick = async () => {
   if (hasHarmony) { harmony = !harmony; store.set("harmony", harmony ? "1" : "0"); return render(); }
   const r = await fetch("/api/job", {method: "POST", headers: {"Content-Type": "application/json"},
@@ -2093,6 +2496,7 @@ $("#instSel").onchange = e => {
   if (e.target.value === "custom") return;
   inst = +e.target.value;            // what the player's instrument is (playback sounds at concert pitch)
   store.set("inst:" + file, inst);
+  store.set("inst", inst);           // songs not opened yet start on the same instrument
   setT(inst);
 };
 // The View menu closes on a click elsewhere or Escape, like any dropdown.
@@ -2102,7 +2506,7 @@ document.querySelectorAll("[data-step]").forEach(b => b.onclick = () => setT(t +
 $("#dlFmt").value = store.get("dlFmt") || "pdf";
 $("#dlFmt").onchange = e => store.set("dlFmt", e.target.value);
 function download(fmt) {
-  location.href = `/api/export?fmt=${fmt}&f=${encodeURIComponent(file)}&t=${t}&clef=${clef}&detail=${detail}&lyrics=${lyrics ? 1 : 0}&harmony=${harmony ? 1 : 0}&bars=${barsParam()}&style=${look}&enh=${enh() ? 1 : 0}&label=${encodeURIComponent(label())}`;
+  location.href = `/api/export?fmt=${fmt}&f=${encodeURIComponent(file)}&t=${t}&clef=${clef}&detail=${detail}&lyrics=${lyrics ? 1 : 0}&harmony=${harmony ? 1 : 0}&chords=${chords ? 1 : 0}&solos=${solos ? 1 : 0}&bars=${barsParam()}&style=${look}&enh=${enh() ? 1 : 0}&label=${encodeURIComponent(label())}`;
 }
 $("#pdf").onclick = () => download($("#dlFmt").value);
 $("#score").onchange = e => loadList(e.target.value);
@@ -2190,30 +2594,108 @@ function measureRect(measureEl, cls) {
   return r;
 }
 
+// The wind samples were recorded with a heavy vibrato (pitch and loudness wobbling ~5 times a
+// second). Smooth it out, keeping a trace so held notes don't sound frozen: follow the phase of
+// the note's fundamental and re-time the sample so it runs steadily, then level the loudness.
+const VIBRATO_KEPT = 0.15;
+function smoothVibrato(buf, freq) {
+  const sr = buf.sampleRate, n = buf.length, x = buf.getChannelData(0);
+  const box = (a, w) => {   // centred moving average
+    const sum = new Float64Array(n + 1), out = new Float64Array(n), h = Math.max(1, Math.round(w / 2));
+    for (let i = 0; i < n; i++) sum[i + 1] = sum[i] + a[i];
+    for (let i = 0; i < n; i++) {
+      const lo = Math.max(0, i - h), hi = Math.min(n, i + h);
+      out[i] = (sum[hi] - sum[lo]) / (hi - lo);
+    }
+    return out;
+  };
+  // Shift the fundamental to 0 Hz; averaging over whole periods cancels the other harmonics.
+  const w = 2 * Math.PI * freq / sr, win = Math.max(2, Math.round(0.02 * freq)) * sr / freq;
+  let re = new Float64Array(n), im = new Float64Array(n);
+  for (let i = 0; i < n; i++) { re[i] = x[i] * Math.cos(w * i); im[i] = -x[i] * Math.sin(w * i); }
+  re = box(box(re, win), win); im = box(box(im, win), win);
+  let peak = 0;
+  for (let i = 0; i < n; i++) peak = Math.max(peak, Math.hypot(re[i], im[i]));
+  if (!peak) return buf;
+  // lag[i]: how many samples the note has run ahead of a steady pitch by sample i.
+  const lag = new Float64Array(n);
+  let last = null, total = 0;
+  for (let i = 0; i < n; i++) {
+    if (Math.hypot(re[i], im[i]) > 0.1 * peak) {   // too quiet (attack, tail): hold
+      const ph = Math.atan2(im[i], re[i]);
+      if (last !== null) {
+        const d = ph - last;
+        total += d - 2 * Math.PI * Math.round(d / (2 * Math.PI));
+      }
+      last = ph;
+    } else last = null;
+    lag[i] = total / w * (1 - VIBRATO_KEPT);
+  }
+  const square = new Float64Array(n);
+  for (let i = 0; i < n; i++) square[i] = x[i] * x[i];
+  const fast = box(square, 0.05 * sr), slow = box(fast, 0.5 * sr);
+  const gain = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / sr, fade = Math.max(0, Math.min(1, (t - 0.1) / 0.2));   // leave the attack alone
+    const g = Math.max(0.5, Math.min(2, Math.sqrt(slow[i] / (fast[i] || 1e-12) || 1)));
+    gain[i] = Math.pow(g, fade * (1 - VIBRATO_KEPT));
+  }
+  for (let c = 0; c < buf.numberOfChannels; c++) {
+    const data = buf.getChannelData(c), src = data.slice();
+    for (let i = 0; i < n; i++) {
+      let pos = i - lag[i];
+      pos = i - lag[Math.max(0, Math.min(n - 1, Math.round(pos)))];
+      pos = Math.max(1, Math.min(n - 3, pos));
+      const k = Math.floor(pos), f = pos - k;   // cubic interpolation
+      const a = src[k - 1], b = src[k], d = src[k + 1], e = src[k + 2];
+      data[i] = gain[k] * (b + 0.5 * f * (d - a + f * (2 * a - 5 * b + 4 * d - e + f * (3 * (b - d) + e - a))));
+    }
+  }
+  return buf;
+}
+
+const SAMPLE_LEVEL = 3;   // the samples are recorded quietly (peaks around 0.17)
 const player = {
   file: null, notes: [], measures: [], noteById: {}, totalQ: 0, bpm: 120,
   speed: +(store.get("speed") || 1), sound: store.get("sound") || "alto_sax",
   ctx: null, master: null, playing: false, pending: 0, posQ: 0, startQ: 0, startTime: 0, voices: [],
   fonts: {}, buffers: {}, lit: [], litMeasure: null, hlRect: null, dragging: false, wasPlaying: false,
   notesOn: store.get("notesOn") !== "0", orig: store.get("orig") || "off", audioInfo: null,
-  audio: Object.assign(new Audio(), {preload: "auto", preservesPitch: true, volume: 0.9}),
+  audio: Object.assign(new Audio(), {preload: "auto", preservesPitch: true,
+    volume: +(store.get("origVol") ?? 30) / 100}),   // under the notes, so the two are easy to compare,
 
   // Original audio is the reference clock's follower: bar 1 (q = 0) is at audioInfo.offset seconds.
   origOn() { return this.orig !== "off" && !!this.audioInfo && this.audioInfo.available.includes(this.orig); },
-  audioTimeFor(q) { return this.audioInfo.offset + q * 60 / this.bpm; },
+  audioTimeFor(q) { return this.audioInfo.offset + this.timeAt(q); },
+  // Seconds from bar 1 to beat q at full speed, and back. Where the recording's tempo moves
+  // (an orchestra), audioInfo.beats has the time of every beat and playback moves with it.
+  timeAt(q) {
+    const b = this.audioInfo && this.audioInfo.beats;
+    if (!b || b.length < 2) return q * 60 / this.bpm;
+    const i = Math.max(0, Math.min(b.length - 2, Math.floor(q)));
+    return b[i] - b[0] + (q - i) * (b[i + 1] - b[i]);
+  },
+  beatAt(sec) {
+    const b = this.audioInfo && this.audioInfo.beats;
+    if (!b || b.length < 2) return sec * this.bpm / 60;
+    const t = sec + b[0];
+    let lo = 0, hi = b.length - 2;
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (b[mid] <= t) lo = mid; else hi = mid - 1; }
+    return lo + (t - b[lo]) / (b[lo + 1] - b[lo]);
+  },
   syncAudioSource() {
     if (!this.origOn()) return;
     const src = `/api/audio?f=${encodeURIComponent(this.file)}&which=${this.orig}`;
     if (this.audio.dataset.src !== src) { this.audio.src = src; this.audio.dataset.src = src; }
   },
 
-  secPerQ() { return 60 / this.bpm / this.speed; },
   // Where playback is *as heard*: the AudioContext clock runs ahead of the speakers by the
   // output latency (~0.17 s in Chrome), so subtract it - otherwise the highlight leads the sound.
   latency() { return (this.ctx && (this.ctx.outputLatency || this.ctx.baseLatency)) || 0; },
   now() {
     if (!this.playing) return this.posQ;
-    return this.startQ + Math.max(0, this.ctx.currentTime - this.latency() - this.startTime) / this.secPerQ();
+    return this.beatAt(this.timeAt(this.startQ)
+      + Math.max(0, this.ctx.currentTime - this.latency() - this.startTime) * this.speed);
   },
   sounding(n) { return Math.max(21, Math.min(108, n.pitch - inst)); },
 
@@ -2259,7 +2741,9 @@ const player = {
         if (this.buffers[k] || !font[midiName(m)]) return;
         const b64 = font[midiName(m)].split(",")[1];
         const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
-        this.buffers[k] = await this.ctx.decodeAudioData(bytes.buffer);
+        const buf = await this.ctx.decodeAudioData(bytes.buffer);
+        this.buffers[k] = this.sound === "acoustic_grand_piano" ? buf
+          : smoothVibrato(buf, 440 * Math.pow(2, (m - 69) / 12));
       }));
       $("#soundMsg").textContent = "";
       return true;
@@ -2275,7 +2759,9 @@ const player = {
       this.ctx = new AudioContext();
       this.master = this.ctx.createGain();
       this.master.gain.value = 0.8;
-      this.master.connect(this.ctx.destination);
+      const limit = this.ctx.createDynamicsCompressor();   // chords can't clip
+      limit.threshold.value = -6; limit.ratio.value = 20; limit.attack.value = 0.002; limit.knee.value = 0;
+      this.master.connect(limit); limit.connect(this.ctx.destination);
     }
     await this.ctx.resume();
     if (this.posQ >= this.totalQ - 0.01) this.posQ = 0;
@@ -2292,7 +2778,7 @@ const player = {
       a.currentTime = Math.max(0, this.audioTimeFor(this.posQ));
       try { await a.play(); } catch (err) { $("#soundMsg").textContent = "couldn't play the original audio"; }
       if (token !== this.pending) { a.pause(); return; }
-      if (!a.paused) { this.posQ = (a.currentTime - this.audioInfo.offset) * this.bpm / 60; lead = 0; }
+      if (!a.paused) { this.posQ = this.beatAt(a.currentTime - this.audioInfo.offset); lead = 0; }
     }
     this.pending = 0;
     this.playing = true;
@@ -2301,7 +2787,7 @@ const player = {
     this.startTime = this.ctx.currentTime + lead;
     this.gapBase = null;
     this.lastResync = 0;
-    const spq = this.secPerQ();
+    const startSec = this.timeAt(this.startQ), when = q => (this.timeAt(q) - startSec) / this.speed;
     // Grace notes (ids ending "-g") are a few ms long in the score - shorter than a sample's
     // attack, so they'd be inaudible. Play each for ~90 ms ending on its note's beat, starting
     // past the attack, with the note slurred out of it (a scoop).
@@ -2310,15 +2796,16 @@ const player = {
     if (this.notesOn) this.notes.forEach((n, i) => {
       const endQ = n.q + n.dur;
       if (endQ <= this.startQ) return;
-      let t0 = this.startTime + Math.max(0, n.q - this.startQ) * spq;
-      const t1 = this.startTime + (endQ - this.startQ) * spq;
+      let t0 = this.startTime + Math.max(0, when(n.q));
+      const t1 = this.startTime + when(endQ);
       const m = this.sounding(n), prev = this.notes[i - 1];
       const afterGrace = prev && isGrace(prev) && Math.abs(prev.q + prev.dur - n.q) < 0.01;
       const slurred = (n.legato && prev && Math.abs(prev.q + prev.dur - n.q) < 1e-6 || afterGrace) && n.q > this.startQ;
       const grace = isGrace(n);
       if (grace) t0 = Math.max(this.startTime, t1 - GRACE_S);
       const buf = sampled && this.buffers[this.sound + ":" + m];
-      this.voices.push(buf ? this.sample(buf, t0, t1, slurred || grace) : this.synth(m, t0, t1, slurred || grace));
+      const bend = n.glissTo ? n.glissTo - n.pitch : 0;
+      this.voices.push(buf ? this.sample(buf, t0, t1, slurred || grace, bend) : this.synth(m, t0, t1, slurred || grace, bend));
     });
     requestAnimationFrame(() => this.tick());
   },
@@ -2332,25 +2819,33 @@ const player = {
     g.connect(this.master);
     return g;
   },
-  sample(buf, t0, t1, slurred) {
+  // A glissando: hold the note briefly, then slide `bend` semitones to land as the next one starts.
+  slide(param, base, t0, t1, bend) {
+    if (!bend) return;
+    param.setValueAtTime(base, Math.max(t0 + (t1 - t0) * 0.25, t1 - 0.35));   // a held note slides late
+    param.exponentialRampToValueAtTime(base * Math.pow(2, bend / 12), t1);
+  },
+  sample(buf, t0, t1, slurred, bend = 0) {
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
+    this.slide(src.playbackRate, 1, t0, t1, bend);
     if (slurred) {
       // Slurred (like a sax slur: new note, no new tongue): skip the sample's attack and
       // crossfade in under the previous note. No pitch slide.
-      src.connect(this.envelope(t0, t1, 0.9, 0.03));
+      src.connect(this.envelope(t0, t1, SAMPLE_LEVEL, 0.03));
       src.start(t0, Math.min(0.08, buf.duration / 4));
     } else {
-      src.connect(this.envelope(t0, t1, 0.9));
+      src.connect(this.envelope(t0, t1, SAMPLE_LEVEL));
       src.start(t0);
     }
     src.stop(t1 + 0.1);
     return src;
   },
-  synth(m, t0, t1, slurred) {
+  synth(m, t0, t1, slurred, bend = 0) {
     const osc = this.ctx.createOscillator();
     osc.type = "triangle";
     osc.frequency.value = 440 * Math.pow(2, (m - 69) / 12);
+    this.slide(osc.frequency, osc.frequency.value, t0, t1, bend);
     osc.connect(this.envelope(t0, t1, 0.35, slurred ? 0.03 : 0.01));
     osc.start(t0); osc.stop(t1 + 0.1);
     return osc;
@@ -2422,7 +2917,7 @@ const player = {
     }
     // Scrub bar + clock (shown in real song time, independent of practice speed).
     if (!this.dragging) $("#scrub").value = q;
-    const fmt = qq => { const s = Math.max(0, Math.round(qq * 60 / this.bpm)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+    const fmt = qq => { const s = Math.max(0, Math.round(this.timeAt(qq))); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
     $("#clock").innerHTML = `<b>${fmt(q)}</b> / ${fmt(this.totalQ)}, bar ${mi + 1}`;
   },
 
@@ -2481,6 +2976,8 @@ $("#notesBtn").onclick = () => restartWith(() => {
   $("#notesBtn").classList.toggle("on", player.notesOn);
 });
 $("#orig").value = player.orig;
+$("#origVol").value = Math.round(player.audio.volume * 100);
+$("#origVol").oninput = e => { player.audio.volume = e.target.value / 100; store.set("origVol", e.target.value); };
 $("#orig").onchange = e => restartWith(() => {
   player.orig = e.target.value; store.set("orig", player.orig); player.syncAudioSource();
 });
@@ -2508,6 +3005,46 @@ const MAJOR = {"-7":"C♭","-6":"G♭","-5":"D♭","-4":"A♭","-3":"E♭","-2":
 const MINOR = {"-7":"A♭","-6":"E♭","-5":"B♭","-4":"F","-3":"C","-2":"G","-1":"D","0":"A","1":"E","2":"B","3":"F♯","4":"C♯","5":"G♯","6":"D♯","7":"A♯"};
 const m21Name = s => s.replace("♭", "-").replace("♯", "#");
 const ID_RE = /^(n\d+|h)-(\d+)/;
+// Chord symbols, in the plain spelling song.py keeps ("Bbm7", "F#m7b5", "C/E", "N.C."); typed
+// the usual other ways too (E-7, EbΔ, F#ø, C°7, Bbmaj7...).
+const CHORD_SUFFIXES = new Set(["", "m", "dim", "aug", "m6", "6", "m7", "mMaj7", "maj7", "7", "dim7", "m7b5",
+  "sus2", "sus4", "9", "maj9", "m9", "11", "m11", "13", "maj13", "m13", "7sus4", "6/9", "add9", "7alt", "7b9",
+  "7#9", "7#11", "7b13", "7#5", "7b5", "maj7#11", "aug7"]);
+const CHORD_ALIASES = {"M": "", maj: "", major: "", "-": "m", mi: "m", min: "m", minor: "m", o: "dim", "°": "dim",
+  "+": "aug", "-6": "m6", mi6: "m6", min6: "m6", M6: "6", maj6: "6", "-7": "m7", mi7: "m7", min7: "m7",
+  M7: "maj7", Ma7: "maj7", Maj7: "maj7", MA7: "maj7", "^7": "maj7", "^": "maj7", "Δ": "maj7", "Δ7": "maj7",
+  major7: "maj7", o7: "dim7", "°7": "dim7", "ø": "m7b5", "ø7": "m7b5", "-7b5": "m7b5", mi7b5: "m7b5",
+  min7b5: "m7b5", "m7(b5)": "m7b5", "-Δ7": "mMaj7", "-maj7": "mMaj7", "m(maj7)": "mMaj7", mmaj7: "mMaj7",
+  minmaj7: "mMaj7", "-^7": "mMaj7", sus: "sus4", "7sus": "7sus4", "+7": "aug7", "7+": "aug7", "-9": "m9",
+  "Δ9": "maj9", M9: "maj9", "-11": "m11", "Δ13": "maj13", "-13": "m13", "69": "6/9", "Δ7#11": "maj7#11", alt: "7alt"};
+const NOTE_PC = {C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11};
+const SHARP_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+const FLAT_NAMES = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"];
+function parseChord(text) {
+  const s = (text || "").trim().replace(/♭/g, "b").replace(/♯/g, "#").replace(/△/g, "Δ").replace(/\s+/g, "");
+  if (/^n\.?c\.?$/i.test(s) || s.toUpperCase() === "N") return "N.C.";
+  const m = s.match(/^([A-Ga-g])([b#]?)(.*?)(?:\/([A-Ga-g])([b#]?))?$/);
+  if (!m) return null;
+  let suffix = m[3] in CHORD_ALIASES ? CHORD_ALIASES[m[3]] : m[3];
+  if (!CHORD_SUFFIXES.has(suffix) && (suffix.length > 14 || !/^(m|maj|dim|aug|sus|add|alt|[0-9b#+()\/,-])*$/.test(suffix))) return null;
+  return m[1].toUpperCase() + m[2] + suffix + (m[4] ? "/" + m[4].toUpperCase() + m[5] : "");
+}
+// A chord moved by `semis`, its letters spelled with flats or sharps.
+function shiftChord(text, semis, flats) {
+  if (!text || text === "N.C.") return text;
+  const name = (letter, acc) => {
+    const pc = (((NOTE_PC[letter] + (acc === "#" ? 1 : acc === "b" ? -1 : 0) + semis) % 12) + 12) % 12;
+    return (flats ? FLAT_NAMES : SHARP_NAMES)[pc];
+  };
+  return text.replace(/^([A-G])([b#]?)/, (_, l, a) => name(l, a)).replace(/\/([A-G])([b#]?)$/, (_, l, a) => "/" + name(l, a));
+}
+// Sharps (+) or flats (-) in a key signature, from a key as song.py writes it (["E-", "major"]).
+function keySharps(k) {
+  const table = k[1] === "minor" ? MINOR : MAJOR;
+  const hit = Object.keys(table).find(s => m21Name(table[s]) === k[0]);
+  return hit === undefined ? 0 : +hit;
+}
+const wrapSharps = s => s > 7 ? s - 12 : s < -7 ? s + 12 : s;
 const VOICES = ev => [...ev.staves.map((_, i) => "n" + i), ...(ev.harmony ? ["h"] : [])];
 
 const editor = {
@@ -2517,19 +3054,44 @@ const editor = {
 
   list(v) { return v === "h" ? (this.ev.harmony = this.ev.harmony || []) : this.ev.staves[+v.slice(1)]; },
   inputDur() { return Math.round(this.base * (this.dot ? 1.5 : 1) * (this.trip ? 2 / 3 : 1)); },
-  barTicks() { const [n, d] = this.ev.time_sig.split("/").map(Number); return n * 4 * TPQ / d; },
+  // Bars: time_sig from bar 1, changing at each of time_changes (from the first bar line at or
+  // after its q), so a song can have the odd 2/4 or 3/4 bar. bars(end): [{q, len, ts}] until one reaches end.
+  barLen(ts) { const [n, d] = ts.split("/").map(Number); return n * 4 * TPQ / d; },
+  bars(end) {
+    const changes = [...(this.ev.time_changes || [])].sort((a, b) => a.q - b.q), out = [];
+    let q = 0, ts = this.ev.time_sig;
+    while (!out.length || q < end) {
+      while (changes.length && changes[0].q <= q) ts = changes.shift().time_sig;
+      out.push({q, len: this.barLen(ts), ts});
+      q += this.barLen(ts);
+    }
+    return out;
+  },
+  barAt(q) { const bs = this.bars(q + 1); return {...bs[bs.length - 1], index: bs.length - 1}; },   // the bar holding tick q
+  barEnd(q) { const b = this.barAt(Math.max(q - 1, 0)); return b.q + b.len; },                      // first bar line at or after q
   draftKey() { return "draft:" + this.slot; },
   dirty() { return !!this.ev && JSON.stringify(this.wire()) !== this.savedJSON; },
 
   fromWire(ev) {
     const conv = list => list.map(e => ({...e, q: toTicks(e.q), d: toTicks(e.d), p: [...e.p]}));
-    return {...ev, length: toTicks(ev.length), staves: ev.staves.map(conv), ...(ev.harmony ? {harmony: conv(ev.harmony)} : {})};
+    const at = list => list.map(e => ({...e, q: toTicks(e.q)}));
+    return {...ev, length: toTicks(ev.length), staves: ev.staves.map(conv), ...(ev.harmony ? {harmony: conv(ev.harmony)} : {}),
+            chords: at(ev.chords || []), key_changes: at(ev.key_changes || []), time_changes: at(ev.time_changes || [])};
   },
   wire() {
     const conv = list => [...list].sort((a, b) => a.q - b.q).map(e => ({...e, q: fromTicks(e.q), d: fromTicks(e.d)}));
-    const ev = this.ev;
-    return {...ev, length: fromTicks(ev.length), staves: ev.staves.map(conv), ...(ev.harmony ? {harmony: conv(ev.harmony)} : {})};
+    const at = list => [...list].sort((a, b) => a.q - b.q).map(e => ({...e, q: fromTicks(e.q)}));
+    const {chords, key_changes, time_changes, ...ev} = this.ev;
+    return {...ev, length: fromTicks(ev.length), staves: ev.staves.map(conv), ...(ev.harmony ? {harmony: conv(ev.harmony)} : {}),
+            ...(chords.length ? {chords: at(chords)} : {}), ...(key_changes.length ? {key_changes: at(key_changes)} : {}),
+            ...(time_changes.length ? {time_changes: at(time_changes)} : {})};
   },
+  // Keys: the concert key in force at tick q, and the key signature as written for the instrument.
+  keyAt(q) {
+    return [{q: 0, key: this.ev.key}, ...[...this.ev.key_changes].sort((a, b) => a.q - b.q)].filter(c => c.q <= q).pop().key;
+  },
+  writtenSharpsAt(q) { return wrapSharps(keySharps(this.keyAt(q)) + this.keyShift()); },
+  keyShift() { return this.keySharps - keySharps(this.ev.key); },   // written minus concert, in fifths
 
   // Load the note list for the current song and detail level (an unsaved draft wins).
   async load() {
@@ -2607,8 +3169,7 @@ const editor = {
       list.splice(0, list.length, ...keep);
       keep.forEach(e => end = Math.max(end, e.q + e.d));
     }
-    const bar = this.barTicks();
-    this.ev.length = Math.max(this.ev.length, Math.ceil(end / bar) * bar, bar);
+    this.ev.length = Math.max(this.ev.length, this.barEnd(end));
     this.sel = this.sel.filter(s => this.list(s.v).includes(s.e));
   },
   commit() {
@@ -2658,18 +3219,19 @@ const editor = {
                      72: "dotted 8th", 96: "quarter", 128: "triplet half", 144: "dotted quarter", 192: "half", 288: "dotted half", 384: "whole"};
     const names = this.keySharps < 0 ? FLATS : SHARPS;
     const pitch = s.e.p.map(m => { const w = m + t; return `${names[((w % 12) + 12) % 12]} ${Math.floor(w / 12) - 1}`; }).join(" and ");
-    const [, den] = this.ev.time_sig.split("/").map(Number), bar = this.barTicks(), beat = 4 * TPQ / den;
-    const where = `bar ${Math.floor(s.e.q / bar) + 1} beat ${+((s.e.q % bar) / beat + 1).toFixed(2)}`;
+    const bar = this.barAt(s.e.q), beat = 4 * TPQ / +bar.ts.split("/")[1];
+    const where = `bar ${bar.index + 1} beat ${+((s.e.q - bar.q) / beat + 1).toFixed(2)}`;
     return [pitch, LENGTHS[s.e.d] || `${+(s.e.d / TPQ).toFixed(2)} beats`, where,
-            s.e.lyric ? `word: ${s.e.lyric}` : "", s.v === "h" ? "harmony" : "", s.e.slur ? "slurred" : "",
+            s.e.lyric ? `word: ${s.e.lyric}` : "", s.v === "h" ? "harmony" : "", s.e.slur ? "slurred" : "", s.e.gliss ? "glissando to the next note" : "",
             s.e.grace != null ? "with grace note" : ""].filter(Boolean).join(", ");
   },
   announce() {
     const text = !this.sel.length ? "" : this.sel.length > 1 ? `${this.sel.length} notes selected` : this.describe(this.sel[0]);
     if (text !== this.said) { this.said = text; $("#sr").textContent = text; }
   },
-  keyAccidental(letter) {
-    const ks = this.keySharps;
+  keyAccidental(letter, q) {
+    if (q == null) q = this.sel.length ? this.sel[0].e.q : 0;
+    const ks = this.ev ? this.writtenSharpsAt(q) : this.keySharps;
     if (ks > 0 && SHARP_ORDER.slice(0, ks).includes(letter)) return 1;
     if (ks < 0 && FLAT_ORDER.slice(0, -ks).includes(letter)) return -1;
     return 0;
@@ -2694,12 +3256,12 @@ const editor = {
     const steps = Math.round((y - best.top) / (best.sp / 2));
     const dia = (treble ? 38 : 26) - steps;                // top line: F5 (treble) or A3 (bass)
     const letter = ((dia % 7) + 7) % 7, octave = Math.floor(dia / 7);
-    const written = 12 * (octave + 1) + LETTER_STEPS[letter] + this.keyAccidental(letter);
     // Time: interpolate between where things are drawn in this bar.
     const mi = player.measures.findIndex(m => m.id === measure.id);
     if (mi < 0) return null;
     const mq = player.measures[mi].q * TPQ;
-    const nq = mi + 1 < player.measures.length ? player.measures[mi + 1].q * TPQ : mq + this.barTicks();
+    const written = 12 * (octave + 1) + LETTER_STEPS[letter] + this.keyAccidental(letter, mq);
+    const nq = mi + 1 < player.measures.length ? player.measures[mi + 1].q * TPQ : mq + this.barAt(mq).len;
     // The bar's music starts at its first note or rest (rests fill every gap), or in an empty
     // bar (a whole-bar rest is drawn centred) just after any clef/key/time at the line's start.
     const anchors = [];
@@ -2732,6 +3294,12 @@ const editor = {
 
   // ---- clicks and keys
   click(e) {
+    const harm = e.target.closest && e.target.closest("g.harm");
+    const cm = harm && harm.id.match(/^c-(\d+)$/);
+    if (cm) {   // ids number the chords in time order
+      const c = [...this.ev.chords].sort((a, b) => a.q - b.q)[+cm[1]];
+      if (c) return this.editChord(c.q);
+    }
     const hit = this.hitNote(e.target);
     if (hit) {
       const ev = this.list(hit.v)[hit.i];
@@ -2753,6 +3321,7 @@ const editor = {
     if (mod && (e.key === "z" || e.key === "Z")) { e.preventDefault(); e.shiftKey ? this.redo() : this.undo(); return true; }
     if (mod && e.key === "y") { e.preventDefault(); this.redo(); return true; }
     if (mod && e.key === "s") { e.preventDefault(); this.save(); return true; }
+    if (mod && (e.key === "k" || e.key === "K")) { e.preventDefault(); this.editChord(); return true; }
     if (mod || e.altKey && !e.key.startsWith("Arrow")) return false;
     const k = e.key;
     const act = {
@@ -2760,6 +3329,7 @@ const editor = {
       ArrowLeft: () => e.altKey ? this.nudge(-1) : this.step(-1), ArrowRight: () => e.altKey ? this.nudge(1) : this.step(1),
       Delete: () => this.remove(), Backspace: () => this.remove(), "+": () => this.addAfter(), "=": () => this.addAfter(), Escape: () => { this.sel = []; this.highlight(); },
       Enter: () => this.editLyric(), l: () => this.editLyric(), L: () => this.editLyric(),
+      k: () => this.editChord(), K: () => this.editChord(),
       s: () => this.slur(), S: () => this.slur(), "/": () => this.grace(-1), "?": () => this.grace(1),
       ".": () => this.setLength({dot: !this.dot}), t: () => this.setLength({trip: !this.trip}), T: () => this.setLength({trip: !this.trip}),
       1: () => this.setLength({base: 24}), 2: () => this.setLength({base: 48}), 3: () => this.setLength({base: 96}),
@@ -2820,7 +3390,7 @@ const editor = {
       const written = s.e.p[s.e.p.length - 1] + t;
       let best = null;
       for (let o = 0; o < 10; o++) {
-        const cand = 12 * (o + 1) + LETTER_STEPS[L] + this.keyAccidental(L);
+        const cand = 12 * (o + 1) + LETTER_STEPS[L] + this.keyAccidental(L, s.e.q);
         if (best === null || Math.abs(cand - written) < Math.abs(best - written)) best = cand;
       }
       const delta = best - t - s.e.p[s.e.p.length - 1];
@@ -2861,6 +3431,11 @@ const editor = {
     const on = !this.sel.every(s => s.e.slur);
     this.change(() => this.sel.forEach(s => { if (on) s.e.slur = true; else delete s.e.slur; }));
   },
+  gliss() {
+    if (!this.sel.length) return;
+    const on = !this.sel.every(s => s.e.gliss);
+    this.change(() => this.sel.forEach(s => { if (on) s.e.gliss = true; else delete s.e.gliss; }));
+  },
   grace(dir) {
     if (!this.sel.length) return;
     this.change(() => this.sel.forEach(s => {
@@ -2870,18 +3445,20 @@ const editor = {
   },
   barOf() {
     const s = this.sel[0];
-    return s ? Math.floor(s.e.q / this.barTicks()) * this.barTicks() : null;
+    return s ? this.barAt(s.e.q).q : null;
   },
   insertBar() {
-    const bar = this.barTicks(), at = this.barOf() ?? this.ev.length;
+    const at = this.barOf() ?? this.ev.length, bar = this.barAt(at).len;   // a copy of the bar's time signature
     this.change(() => {
       for (const v of VOICES(this.ev)) for (const e of this.list(v)) if (e.q >= at) e.q += bar;
+      for (const c of [...this.ev.chords, ...this.ev.key_changes]) if (c.q >= at && c.q > 0) c.q += bar;
+      for (const c of this.ev.time_changes) if (c.q > at) c.q += bar;
       this.ev.length += bar;
     });
   },
   deleteBar() {
-    const bar = this.barTicks(), at = this.barOf() ?? this.ev.length - bar;
-    if (this.ev.length <= bar) return;
+    const at = this.barOf() ?? this.barAt(this.ev.length - 1).q, bar = this.barAt(at).len;
+    if (this.bars(this.ev.length).length <= 1) return;
     this.change(() => {
       for (const v of VOICES(this.ev)) {
         const list = this.list(v);
@@ -2891,21 +3468,137 @@ const editor = {
           else if (e.q >= at + bar) e.q -= bar;
         }
       }
+      // A chord in the deleted bar carries on into the next one if nothing starts there.
+      for (const list of [this.ev.chords, this.ev.key_changes]) {
+        for (const c of [...list]) {
+          if (c.q >= at + bar) c.q -= bar;
+          else if (c.q >= at) {
+            if (list.some(o => o !== c && o.q >= at + bar && o.q < at + bar + 1) || list.some(o => o !== c && o.q > c.q && o.q < at + bar))
+              list.splice(list.indexOf(c), 1);
+            else c.q = at;
+          }
+        }
+      }
+      // A time signature starting at the deleted bar carries on from the next one, unless
+      // that bar starts its own.
+      const times = this.ev.time_changes;
+      for (const c of [...times]) if (c.q >= at + bar) c.q -= bar;
+      for (const c of [...times]) if (c.q === at && times.filter(o => o.q === at).length > 1) { times.splice(times.indexOf(c), 1); break; }
+      this.tidyTimes();
       this.ev.length -= bar;
       this.sel = [];
     });
   },
   // `written` is the key signature as shown for the instrument; the note list keeps concert pitch.
+  // With a note selected past bar 1, the key changes from that bar on.
   setKey(written) {
-    const mode = this.ev.key[1] === "minor" ? "minor" : "major", table = mode === "minor" ? MINOR : MAJOR;
+    const at = this.barOf() || 0, before = at ? this.keyAt(at - 1) : null;
+    const here = at ? this.keyAt(at) : this.ev.key;
+    const mode = here[1] === "minor" ? "minor" : "major", table = mode === "minor" ? MINOR : MAJOR;
     const pc = name => ({C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11})[name[0]] + (name.includes("♯") ? 1 : name.includes("♭") ? -1 : 0);
     const concertPc = (((pc(table[written]) - t) % 12) + 12) % 12;
     const concert = Object.keys(table).filter(k => (pc(table[k]) % 12 + 12) % 12 === concertPc)
       .sort((a, b) => Math.abs(a) - Math.abs(b))[0];
-    this.wantSharps = +written;   // if the page spells it the other way, flip it (see drawn)
-    this.change(() => { this.ev.key = [m21Name(table[concert]), mode]; });
+    const key = [m21Name(table[concert]), mode];
+    if (!at) {
+      this.wantSharps = +written;   // if the page spells it the other way, flip it (see drawn)
+      return this.change(() => { this.ev.key = key; });
+    }
+    this.change(() => {
+      const list = this.ev.key_changes, old = list.find(c => c.q === at);
+      if (old) list.splice(list.indexOf(old), 1);
+      if (keySharps(key) !== keySharps(before)) list.push({q: at, key});   // same as before: no change
+    });
   },
-  setTime(ts) { this.change(() => { this.ev.time_sig = ts; }); },
+
+  // ---- chord symbols (kept at concert pitch; typed and shown as written for the instrument)
+  chordAt(q) { return this.ev.chords.find(c => c.q === q); },
+  writtenChord(c) { return shiftChord(c.c, t, this.writtenSharpsAt(c.q) < 0); },
+  // Type the chord at a position: a clicked chord's, or the selected note's (a new one there).
+  editChord(q) {
+    if (q == null) { if (!this.sel.length) return; q = this.sel[0].e.q; }
+    if (!chords) { chords = true; store.set("chords", "1"); this.afterRender = () => this.editChord(q); return render(); }
+    const existing = this.chordAt(q);
+    const i = existing ? this.ev.chords.indexOf(existing) : -1;
+    // Place the box over the chord, else over the note at q, else over its bar.
+    const note = this.ev.staves[0].find(e => e.q === q);
+    const anchor = (i >= 0 && document.getElementById(`c-${[...this.ev.chords].sort((a, b) => a.q - b.q).indexOf(existing)}`))
+      || (note && document.getElementById(`n0-${this.ev.staves[0].indexOf(note)}`))
+      || document.getElementById((player.measures[this.barAt(q).index] || {}).id);
+    if (!anchor) return;
+    const measure = anchor.closest("g.measure"), staff = measure && measure.querySelector("g.staff");
+    const ab = anchor.getBoundingClientRect(), sb = (staff || anchor).getBoundingClientRect();
+    const inp = document.createElement("input");
+    inp.className = "chord-input";
+    inp.value = existing ? this.writtenChord(existing) : "";
+    inp.placeholder = "Dm7";
+    inp.setAttribute("aria-label", "Chord symbol, as written for your instrument (empty to remove)");
+    inp.title = "As written for your instrument: Dm7, E-7, Bb7, F#ø, Cmaj7, C/E, N.C. (empty removes it)";
+    inp.style.left = `${ab.left + window.scrollX - 8}px`;
+    inp.style.top = `${Math.min(ab.top, sb.top) + window.scrollY - 44}px`;
+    document.body.append(inp);
+    inp.focus(); inp.select();
+    let done = false;
+    const notes = this.ev.staves[0];
+    const finish = (save, move) => {
+      if (done) return;
+      const text = inp.value.trim();
+      const plain = text ? parseChord(text) : "";
+      if (save && plain === null) {   // not a chord we can read: say so, keep the box open
+        inp.classList.add("bad"); inp.title = "Not a chord symbol: try e.g. Dm7, Bb7, F#ø, Cmaj7, C/E"; return;
+      }
+      done = true; inp.remove();
+      const nextQ = !move ? null : move > 0 ? (notes.find(e => e.q > q) || {}).q : [...notes].reverse().find(e => e.q < q)?.q;
+      if (nextQ != null) {
+        const n = notes.find(e => e.q === nextQ);
+        if (n) this.sel = [{v: "n0", e: n}];
+        this.afterRender = () => this.editChord(nextQ);
+      }
+      const concert = plain ? shiftChord(plain, -t, keySharps(this.keyAt(q)) < 0) : "";
+      if (save && concert !== (existing ? existing.c : "")) {
+        this.change(() => {
+          if (existing) this.ev.chords.splice(this.ev.chords.indexOf(existing), 1);
+          if (concert) this.ev.chords.push({q, c: concert});   // one you typed: no longer unsure
+        });
+      } else if (nextQ != null) { this.highlight(); const go = this.afterRender; this.afterRender = null; go(); }
+    };
+    inp.oninput = () => inp.classList.remove("bad");
+    inp.onkeydown = ev => {
+      ev.stopPropagation();
+      if (ev.key === "Enter") { ev.preventDefault(); finish(true); }
+      else if (ev.key === "Tab") { ev.preventDefault(); finish(true, ev.shiftKey ? -1 : 1); }
+      else if (ev.key === "Escape") { done = true; inp.remove(); }
+    };
+    inp.onblur = () => { if (!done) { finish(true); if (!done) { done = true; inp.remove(); } } };
+  },
+  // With a note selected past bar 1, the time signature changes from that bar on (until the
+  // next change); picking the one before it removes the change.
+  setTime(ts) {
+    const at = this.barOf() || 0;
+    this.change(() => {
+      const list = this.ev.time_changes;
+      if (!at) this.ev.time_sig = ts;
+      else {
+        const old = list.find(c => c.q === at);
+        if (old) list.splice(list.indexOf(old), 1);
+        if (this.barAt(at - 1).ts !== ts) list.push({q: at, time_sig: ts});
+      }
+      this.tidyTimes();
+    });
+  },
+  // Keep the time changes that change something, each moved to the bar line it takes effect at.
+  tidyTimes() {
+    const kept = [];
+    let current = this.ev.time_sig;
+    for (const c of [...this.ev.time_changes].sort((a, b) => a.q - b.q)) {
+      if (c.q <= 0 || c.time_sig === current) continue;
+      this.ev.time_changes = kept;
+      c.q = this.barEnd(c.q);
+      kept.push(c);
+      current = c.time_sig;
+    }
+    this.ev.time_changes = kept;
+  },
 
   editLyric() {
     const s = this.sel[0];
@@ -3000,7 +3693,7 @@ const editor = {
     if (!showHarmony && this.voice === "h") this.voice = "n0";
     document.querySelectorAll("[data-voice]").forEach(b => b.classList.toggle("on", b.dataset.voice === this.voice));
     document.querySelectorAll("#editBar [data-act]").forEach(b => {
-      if (["add", "delete", "lyric", "slur", "grace"].includes(b.dataset.act)) b.disabled = !this.sel.length;
+      if (["add", "delete", "lyric", "slur", "grace", "chord"].includes(b.dataset.act)) b.disabled = !this.sel.length;
     });
     $("#undoBtn").disabled = !this.undoStack.length;
     $("#redoBtn").disabled = !this.redoStack.length;
@@ -3011,10 +3704,15 @@ const editor = {
     const state = $("#editState");
     state.classList.toggle("dirty", dirty && !message);
     state.textContent = message || (dirty ? "Unsaved changes" : this.edited ? "Your saved edits" : "The original transcription");
-    const mode = this.ev.key[1] === "minor" ? "minor" : "major";
+    const at = this.barOf() || 0, here = this.keyAt(at), shown = at ? this.writtenSharpsAt(at) : this.keySharps;
+    const mode = here[1] === "minor" ? "minor" : "major";
+    $("#keyLabel").textContent = at ? `Key from bar ${this.barAt(at).index + 1}` : "Key";
+    $("#timeLabel").textContent = at ? `Time from bar ${this.barAt(at).index + 1}` : "Time";
+    $("#keySel").title = at ? "Change key from the selected note's bar on (pick the key before it to remove a change)"
+      : "The key as written for your instrument (select a note in a later bar to change key there)";
     $("#keySel").innerHTML = Object.keys(MAJOR).sort((a, b) => a - b).map(k =>
-      `<option value="${k}"${+k === this.keySharps ? " selected" : ""}>${(mode === "minor" ? MINOR : MAJOR)[k]} ${mode}</option>`).join("");
-    $("#timeSel").value = this.ev.time_sig;
+      `<option value="${k}"${+k === shown ? " selected" : ""}>${(mode === "minor" ? MINOR : MAJOR)[k]} ${mode}</option>`).join("");
+    $("#timeSel").value = this.barAt(at).ts;
   },
 };
 
@@ -3024,8 +3722,9 @@ document.querySelectorAll("[data-base]").forEach(b => b.onclick = () => editor.s
 $("#dotBtn").onclick = () => editor.setLength({dot: !editor.dot});
 $("#tripBtn").onclick = () => editor.setLength({trip: !editor.trip});
 document.querySelectorAll("#editBar [data-act]").forEach(b => b.onclick = () => ({
-  add: () => editor.addAfter(), delete: () => editor.remove(), lyric: () => editor.editLyric(), slur: () => editor.slur(),
+  add: () => editor.addAfter(), delete: () => editor.remove(), lyric: () => editor.editLyric(), slur: () => editor.slur(), gliss: () => editor.gliss(),
   grace: () => editor.grace(-1), insertBar: () => editor.insertBar(), deleteBar: () => editor.deleteBar(),
+  chord: () => editor.editChord(),
 })[b.dataset.act]());
 $("#keySel").onchange = e => editor.setKey(e.target.value);
 $("#timeSel").onchange = e => editor.setTime(e.target.value);
@@ -3049,7 +3748,7 @@ function showWelcome(show) { $("#welcome").hidden = !show; if (!show) store.set(
 $("#helpBtn").onclick = () => { showWelcome($("#welcome").hidden); if (!$("#welcome").hidden) window.scrollTo({top: 0}); };
 $("#welcomeClose").onclick = () => showWelcome(false);
 $("#welcomeNew").onclick = () => { showWelcome(false); openNew(); };
-if (!store.get("welcomed")) showWelcome(true);
+// Only for someone with no songs yet (see loadList); the ? button brings it back.
 $("#pick").onclick = () => $("#file").click();
 $("#file").onchange = e => {
   chosenFile = e.target.files[0] || null;
@@ -3090,11 +3789,12 @@ async function poll() {
   // say, the result of an earlier job still remembered by the server after a refresh).
   const watched = startedAt !== 0 || j.state === "running";
   if (!watched) return;
-  $("#new h2").textContent = j.kind === "harmony" ? "Adding harmony" : j.kind === "split" ? "Splitting" : "Add a song";
-  $("#newForm").hidden = (j.kind === "harmony" || (j.kind === "split" && mode !== "split")) && j.state !== "idle";
+  $("#new h2").textContent = j.kind === "harmony" ? "Adding harmony" : j.kind === "chords" ? "Adding chords"
+    : j.kind === "split" ? "Splitting" : "Add a song";
+  $("#newForm").hidden = (j.kind === "harmony" || j.kind === "chords" || (j.kind === "split" && mode !== "split")) && j.state !== "idle";
   $("#splitGo").disabled = j.state === "running";
   if (j.state === "running") {
-    $("#new").hidden = false; $("#go").disabled = true; $("#harmonyBtn").disabled = true;
+    $("#new").hidden = false; $("#go").disabled = true; $("#harmonyBtn").disabled = true; $("#chordsBtn").disabled = true;
     if (!startedAt) startedAt = Date.now();
     const secs = Math.round((Date.now() - startedAt) / 1000);
     const steps = j.log.map(esc);
@@ -3102,10 +3802,11 @@ async function poll() {
     showProgress((steps.length ? steps.join("\n") : "<b>Starting…</b>") + `\n${secs}s elapsed`);
     return setTimeout(poll, 1000);
   }
-  $("#go").disabled = false; $("#harmonyBtn").disabled = false; startedAt = 0;
+  $("#go").disabled = false; $("#harmonyBtn").disabled = false; $("#chordsBtn").disabled = false; startedAt = 0;
   if (j.state === "error") return showProgress(j.error, true);
   if (j.state === "done" && j.result) {
     showProgress(j.kind === "harmony" ? "<b>Harmony added.</b> It shows as a second voice with stems down."
+                 : j.kind === "chords" ? "<b>Chords added.</b> They show above the staff; in Edit, click one to change it."
                  : j.kind === "split" ? `<b>Split.</b> Mix the parts of ${esc(j.result)} below.`
                  : `<b>Done.</b> Showing ${esc(j.result)}`);
     if (j.kind === "split") {
@@ -3121,6 +3822,7 @@ async function poll() {
 async function loadList(select) {
   const list = await (await fetch("/api/list")).json();
   if (!list.length) {
+    if (!store.get("welcomed")) showWelcome(true);
     $("#new").hidden = false;
     $("#pages").innerHTML = `<div id="msg">No songs yet. Paste a YouTube link above, or choose an audio file, to make your first score.</div>`;
     return;
@@ -3129,9 +3831,11 @@ async function loadList(select) {
   // "Song name/vocals.musicxml" -> "Song name (vocals)"
   const songLabel = f => { const m = f.match(/^(.*)\/([^/]+)\.musicxml$/); return m ? `${m[1]} (${m[2]})` : f; };
   $("#score").innerHTML = list.map(f => `<option value="${esc(f)}"${f === file ? " selected" : ""}>${esc(songLabel(f))}</option>`).join("");
+  store.set("file", file);
   const switched = file !== player.file;
-  t = +(store.get("t:" + file) ?? 9);
-  inst = +(store.get("inst:" + file) ?? 9);
+  const seen = store.get("t:" + file) !== null;   // a song's own settings win over the last instrument
+  inst = +(store.get("inst:" + file) ?? (seen ? null : store.get("inst")) ?? 9);
+  t = +(store.get("t:" + file) ?? inst);
   detail = store.get("level:" + file) || "balanced";
   if (switched) player.reset(file);
   render();
@@ -3309,6 +4013,22 @@ function showSites(sites) {
   fetch("/api/songs").then(r => r.json()).then(d => showSites(d.sites)).catch(() => {});
   setMode(mode);
   await loadList();
+  // Back where you were after a refresh.
+  const at = JSON.parse(sessionStorage.getItem("at") || "null");
+  if (at && at.file === file) {
+    for (let i = 0; i < 100 && !player.notes.length; i++) await new Promise(r => setTimeout(r, 100));
+    player.seek(at.q); window.scrollTo(0, at.y);
+  }
+  window.addEventListener("pagehide", () => {
+    try { sessionStorage.setItem("at", JSON.stringify({file, q: player.now(), y: window.scrollY})); } catch {}
+  });
+  // If the app is updated while this page is open, offer a refresh; never force one.
+  let version = null;
+  new EventSource("/api/live").onmessage = e => {
+    if (version && version !== e.data) $("#updated").hidden = false;
+    version = version || e.data;
+  };
+  $("#updated").onclick = () => location.reload();
   poll();   // pick up a job that was already running (e.g. after a page refresh)
 })();
 
@@ -3318,4 +4038,5 @@ function showSites(sites) {
 
 
 if __name__ == "__main__":
-    serve(Path(sys.argv[1]) if len(sys.argv) > 1 else None)
+    paths = [a for a in sys.argv[1:] if a != "--no-open"]
+    serve(Path(paths[0]) if paths else None, open_browser="--no-open" not in sys.argv)

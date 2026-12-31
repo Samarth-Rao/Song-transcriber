@@ -7,14 +7,18 @@ Pipeline: yt-dlp (optional) -> Demucs (stem separation) -> Basic Pitch (audio ->
 When done it opens a local viewer (viewer.py) with transpose buttons, e.g. for alto sax.
 """
 import argparse
+import copy
 import contextlib
 import io
 import json
 import logging
+import tempfile
+import math
 import re
 import subprocess
 import sys
 import warnings
+from fractions import Fraction
 from pathlib import Path
 
 import viewer
@@ -23,8 +27,8 @@ warnings.filterwarnings("ignore")
 logging.getLogger().setLevel(logging.ERROR)
 
 ROOT = Path(__file__).resolve().parent
-PARTS = ["vocals", "bass", "other", "guitar", "piano"]
-MONOPHONIC = {"vocals", "bass"}
+PARTS = ["vocals", "bass", "other", "guitar", "piano", "melody"]   # melody: instrumental music
+MONOPHONIC = {"vocals", "bass", "melody"}
 # Rough pitch ranges (Hz) per part, to cut down on junk notes.
 FREQ_RANGE = {"vocals": (80, 1100), "bass": (30, 400)}
 
@@ -75,6 +79,24 @@ def clean_url(url: str) -> str:
     return f"https://www.youtube.com/watch?v={video_id}"
 
 
+def run_ffmpeg(args: list, **kw) -> subprocess.CompletedProcess:
+    """Run ffmpeg or ffprobe (output captured), saying so plainly when the tool itself is
+    missing or won't start, instead of blaming the file. It won't start when Homebrew has
+    upgraded a library it links to (x265, say) without rebuilding it: macOS kills it
+    before it reads anything."""
+    try:
+        result = subprocess.run(args, capture_output=True, **kw)
+    except FileNotFoundError:
+        raise PipelineError(f"{args[0]} isn't installed. Install it with: brew install ffmpeg") from None
+    err = result.stderr if isinstance(result.stderr, str) else result.stderr.decode(errors="replace")
+    if result.returncode < 0 or "Library not loaded" in err:
+        why = next((line.strip() for line in err.splitlines() if "Library not loaded" in line),
+                   f"it stopped with signal {-result.returncode}")
+        raise PipelineError(f"{args[0]} won't start on this computer ({why}).\n\n"
+                            "Updating it usually fixes this: brew upgrade ffmpeg")
+    return result
+
+
 def decode_clean(src: Path, dest: Path, headroom_db=1.0) -> Path:
     """Decode any audio file to a 16-bit WAV without clipping.
 
@@ -86,14 +108,13 @@ def decode_clean(src: Path, dest: Path, headroom_db=1.0) -> Path:
     import numpy as np
     import soundfile as sf
 
-    has_audio = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
-                                "stream=codec_type", "-of", "csv=p=0", str(src)],
-                               capture_output=True, text=True).stdout.strip()
+    has_audio = run_ffmpeg(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                            "stream=codec_type", "-of", "csv=p=0", str(src)], text=True).stdout.strip()
     if not has_audio:
         raise PipelineError(f"{src.name} has no audio track (or isn't an audio/video file).")
     # Any format ffmpeg reads (it reads nearly all of them), as 44.1 kHz stereo float.
-    out = subprocess.run(["ffmpeg", "-v", "error", "-i", str(src), "-map", "0:a:0", "-f", "f32le",
-                          "-ac", "2", "-ar", "44100", "-"], capture_output=True)
+    out = run_ffmpeg(["ffmpeg", "-v", "error", "-i", str(src), "-map", "0:a:0", "-f", "f32le",
+                      "-ac", "2", "-ar", "44100", "-"])
     if out.returncode != 0 or not out.stdout:
         raise PipelineError(f"Couldn't decode {src.name}: {out.stderr.decode().strip()[-300:]}")
     rate = 44100
@@ -233,6 +254,22 @@ def youtube_match(artist: str, title: str, seconds=None) -> str:
     return f"https://www.youtube.com/watch?v={best['id']}"
 
 
+def ytdlp_failure(stderr: str) -> str:
+    """What to tell the user when a yt-dlp download fails: its ERROR lines (not the warnings
+    printed around them), and what to do, in plain words for YouTube's bot check."""
+    errors = [line.removeprefix("ERROR:").strip() for line in stderr.splitlines() if line.startswith("ERROR:")]
+    detail = "\n".join(errors) or stderr.strip()[-600:]
+    outdated = "older than 90 days" in stderr   # yt-dlp's own warning about its version
+    update = "Your yt-dlp is out of date, and updating usually fixes this: brew upgrade yt-dlp"
+    if "Sign in to confirm" in detail:
+        return ("YouTube asked for a sign-in to prove this isn't a bot, so it wouldn't send the audio.\n\n"
+                + (update if outdated else
+                   "YouTube is blocking downloads from your network for now. Try again later, "
+                   "or choose the song as a file instead."))
+    return (f"yt-dlp couldn't download that link:\n{detail}\n\n"
+            + (update if outdated else "If the site changed something, updating usually fixes it: brew upgrade yt-dlp"))
+
+
 def fetch_audio(source: str, out_root: Path) -> Path:
     out_root.mkdir(parents=True, exist_ok=True)
     if re.match(r"https?://", source.strip()):
@@ -252,8 +289,7 @@ def fetch_audio(source: str, out_root: Path) -> Path:
         )
         # 101 = stopped at --max-downloads, i.e. success
         if result.returncode not in (0, 101) or not result.stdout.strip():
-            raise PipelineError(f"yt-dlp couldn't download that link:\n{result.stderr.strip()[-600:]}\n\n"
-                                "If the site changed something, updating usually fixes it: brew upgrade yt-dlp")
+            raise PipelineError(ytdlp_failure(result.stderr))
         original = Path(result.stdout.strip().splitlines()[-1])
         audio = decode_clean(original, original.with_suffix(".wav"))
         if original != audio:
@@ -288,6 +324,23 @@ def separate(audio: Path, part: str, out_dir: Path) -> Path:
     )
     if result.returncode != 0 or not stem.exists():
         raise PipelineError("Demucs failed:\n" + "\n".join(result.stderr.strip().splitlines()[-15:]))
+    return stem
+
+
+def whole_recording(audio: Path, out_dir: Path) -> Path:
+    """The full recording in the place a stem would be, for the main melody of instrumental
+    music: Demucs is trained on pop songs and would cut an orchestra up arbitrarily."""
+    import os
+    import shutil
+
+    stem = out_dir / "separated" / "full" / audio.stem / "melody.wav"
+    if not stem.exists() or stem.stat().st_mtime < audio.stat().st_mtime:
+        stem.parent.mkdir(parents=True, exist_ok=True)
+        stem.unlink(missing_ok=True)
+        try:
+            os.link(audio, stem)   # same file, no extra disk space
+        except OSError:
+            shutil.copy2(audio, stem)
     return stem
 
 
@@ -395,28 +448,92 @@ def transcribe(stem: Path, part: str, mono: bool, words=()):
     return notes, scored
 
 
+def transcribe_melody(stem: Path, bpm=None):
+    """Main melody of an instrumental recording (see melody.py). Returns (notes, beats): beats
+    are the times of each beat where the tempo moves, None where it's steady."""
+    import librosa
+    import melody
+
+    heard = [n[:4] for n in transcribe_basic_pitch(stem, "melody", False)]
+    log("Picking out the main melody")
+    y, sr = librosa.load(str(stem), sr=22050, mono=True)
+    line = melody.join_wobbles(melody.tidy_leaps(melody.pick_melody(heard), heard), y, sr)
+    log("Following the tempo")
+    return [(*n, False) for n in line], melody.follow_beats(heard, y, sr, bpm)
+
+
+def warp_to_beats(beats, bpm, probs=None):
+    """For music whose tempo moves: functions from audio time to "score time", where every beat
+    lasts 60 / bpm, and back; and chord probabilities resampled to score time. The rest of the
+    pipeline then works as if the tempo were steady."""
+    import numpy as np
+    import chords as btc
+
+    at = np.arange(len(beats)) * 60.0 / bpm
+    to_score = lambda t: float(np.interp(t, beats, at))
+    def to_audio(t):   # carries on at the first / last tempo beyond the ends
+        if t < 0:
+            return float(beats[0] + t * bpm / 60 * (beats[1] - beats[0]))
+        if t > at[-1]:
+            return float(beats[-1] + (t - at[-1]) * bpm / 60 * (beats[-1] - beats[-2]))
+        return float(np.interp(t, at, beats))
+    if probs is not None:
+        frames = np.interp(np.arange(0, at[-1], btc.FRAME_S), at, beats) / btc.FRAME_S
+        probs = probs[np.clip(np.round(frames).astype(int), 0, len(probs) - 1)]
+    return to_score, to_audio, probs
+
+
 def transcribe_basic_pitch(stem: Path, part: str, mono: bool):
     from basic_pitch import ICASSP_2022_MODEL_PATH
     from basic_pitch.inference import predict
 
     log("Transcribing notes with Basic Pitch")
     fmin, fmax = FREQ_RANGE.get(part, (None, None))
-    with contextlib.redirect_stdout(io.StringIO()):  # basic-pitch prints debug tensor info
+    # Off standard tuning: listen to a copy played slightly faster or slower to put it right.
+    speed = 2 ** (-tuning_of(stem) / 12)
+    with contextlib.redirect_stdout(io.StringIO()), tempfile.TemporaryDirectory() as tmp:  # basic-pitch prints debug info
+        heard = stem
+        if speed != 1:
+            import librosa
+            import soundfile
+            y, sr = librosa.load(str(stem), sr=22050, mono=True)
+            heard = Path(tmp) / "tuned.wav"
+            soundfile.write(heard, librosa.resample(y, orig_sr=sr * speed, target_sr=sr), sr)
         _, _, events = predict(
-            str(stem), ICASSP_2022_MODEL_PATH,
+            str(heard), ICASSP_2022_MODEL_PATH,
             onset_threshold=0.6 if mono else 0.5,
             frame_threshold=0.3,
             minimum_note_length=100 if mono else 80,
             minimum_frequency=fmin, maximum_frequency=fmax,
         )
-    notes = sorted((float(s), float(e), int(p), float(a)) for s, e, p, a, *_ in events)
+    notes = sorted((float(s) * speed, float(e) * speed, int(p), float(a)) for s, e, p, a, *_ in events)
     if mono:
         notes = to_monophonic(notes)
     return [(s, e, p, a, False) for s, e, p, a in notes]
 
 
+def find_tuning(audio: Path, stem: Path, least=0.15):
+    """Semitones a recording is away from standard tuning (A = 440), saved beside its stem for
+    tuning_of. Old records and sped-up uploads can sit between two keys, where rounding each
+    note to the nearest semitone sends some up and some down. 0 when it's close (< `least`)."""
+    import librosa
+
+    y, sr = librosa.load(str(audio), sr=22050, mono=True, duration=180)
+    tuning = float(librosa.estimate_tuning(y=y, sr=sr))
+    tuning = tuning if abs(tuning) >= least else 0.0
+    if tuning:
+        log(f"The recording is {abs(tuning) * 100:.0f} cents {'sharp' if tuning > 0 else 'flat'}: allowing for that")
+    stem.with_name("tuning.txt").write_text(str(tuning))
+
+
+def tuning_of(stem: Path) -> float:
+    f = stem.with_name("tuning.txt")
+    return float(f.read_text()) if f.exists() else 0.0
+
+
 def crepe_pitch(stem: Path, hop=0.01):
-    """CREPE f0 (Hz) and periodicity (voicing confidence) every `hop` seconds."""
+    """CREPE f0 (Hz, as if in standard tuning) and periodicity (voicing confidence) every `hop`
+    seconds."""
     import librosa
     import torch
     import torchcrepe
@@ -428,7 +545,7 @@ def crepe_pitch(stem: Path, hop=0.01):
     cache = stem.with_name(f"{stem.stem}.crepe{int(hop * 1000)}ms.npy")
     if cache.exists() and cache.stat().st_mtime >= stem.stat().st_mtime:
         f0, per = np.load(cache)
-        return y, f0, per
+        return y, f0 * 2 ** (-tuning_of(stem) / 12), per
     log("Tracking vocal pitch with CREPE")
     device = "mps" if torch.backends.mps.is_available() else "cpu"
     f0, per = torchcrepe.predict(torch.tensor(y)[None], 16000, hop_length=int(16000 * hop),
@@ -437,7 +554,7 @@ def crepe_pitch(stem: Path, hop=0.01):
     per = torchcrepe.filter.median(per, 3)[0].cpu().numpy()
     f0 = torchcrepe.filter.mean(f0, 3)[0].cpu().numpy()
     np.save(cache, np.stack([f0, per]))
-    return y, f0, per
+    return y, f0 * 2 ** (-tuning_of(stem) / 12), per
 
 
 def find_graces(notes, f0, per, hop=0.01, min_slide=0.06, max_slide=0.25, min_dev=1.5, max_dev=4.5):
@@ -483,31 +600,140 @@ def add_graces(sidecar_path: Path):
     return len(info["graces"])
 
 
-def whisper_words(stem: Path):
-    """Words from Whisper as (start_s, end_s, syllables, text), cached next to the stem."""
+def syllable_count(text):
+    """Roughly how many sung syllables a word has: vowel groups in Latin script, one per
+    character in Chinese or Korean, one per mora in Japanese kana."""
     import re
 
-    cache = stem.with_name(stem.stem + ".words.json")
-    if cache.exists():
-        cached = [tuple(w) for w in json.loads(cache.read_text())]
-        if all(len(w) == 4 for w in cached):    # older caches kept timings only
-            return cached
+    asian = re.findall(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]", text)
+    if asian:
+        return max(1, len([c for c in asian if c not in SMALL_KANA]))
+    return max(1, len(re.findall(r"[aeiouy]+", text.lower().rstrip("e") or text.lower())))
+
+
+SMALL_KANA = set("ゃゅょぁぃぅぇぉゎっャュョァィゥェォヮッー")
+# Particles are sung the way they sound, not the way the kana is romanised.
+PARTICLES = {"は": "wa", "を": "o", "へ": "e"}
+
+
+def japanese_words(segments):
+    """Whisper's Japanese "words" are pieces of a word (a kana or two, a kanji): written in
+    romaji, one lyric per piece, the way Japanese vocal music puts a syllable under each note.
+    A piece starting with ん or a small kana belongs to the one before. Kanji need the words
+    around them to be read right, so pykakasi reads the phrase as a whole and a word with
+    kanji is one lyric over all its pieces. English stays as Whisper heard it.
+    Returns (start_s, end_s, syllables, text)."""
+    import re
+    import pykakasi
+
+    kks = pykakasi.kakasi()
+    kanji = re.compile(r"[\u3400-\u9fff]")
+    roman = lambda t: (PARTICLES.get(t) or "".join(c["hepburn"] for c in kks.convert(t))).strip('.,!?;:"、。「」 ')
+    mora = lambda t: max(1, len([c for c in t if c not in SMALL_KANA and not c.isspace()]))
+    words = []
+    for seg in segments:
+        pieces = []   # [text, start_s, end_s]
+        for w in seg["words"]:
+            t = w["word"].strip().strip('、。「」')
+            if not t:
+                continue
+            latin = re.search(r"[A-Za-z]", t)
+            prev_latin = pieces and re.search(r"[A-Za-z]", pieces[-1][0])
+            if latin and prev_latin and not w["word"].startswith(" "):   # "St" + "ay"
+                pieces[-1][0] += t
+                pieces[-1][2] = float(w["end"])
+            elif not latin and pieces and t[0] in SMALL_KANA | set("んン") and not prev_latin:
+                pieces[-1][0] += t
+                pieces[-1][2] = float(w["end"])
+            else:
+                pieces.append([t, float(w["start"]), float(w["end"])])
+        i = 0
+        while i < len(pieces):
+            if re.search(r"[A-Za-z]", pieces[i][0]):
+                t = pieces[i][0].strip('.,!?;:"')
+                words.append((pieces[i][1], pieces[i][2], syllable_count(t), t))
+                i += 1
+                continue
+            j = i
+            while j < len(pieces) and not re.search(r"[A-Za-z]", pieces[j][0]):
+                j += 1
+            run = pieces[i:j]
+            text, bounds = "", []
+            for t, *_ in run:
+                bounds.append((len(text), len(text) + len(t)))
+                text += t
+            claimed, at = set(), 0
+            for chunk in kks.convert(text):
+                pos = text.find(chunk["orig"], at)
+                if pos < 0:
+                    continue
+                at = pos + len(chunk["orig"])
+                span = [k for k, (a, b) in enumerate(bounds) if a < at and b > pos and k not in claimed]
+                if not span:
+                    continue
+                if kanji.search(chunk["orig"]):
+                    claimed.update(span)
+                    r = chunk["hepburn"].strip('.,!?;:"、。「」 ')
+                    if r:
+                        words.append((run[span[0]][1], run[span[-1]][2], mora(chunk["hira"] or r), r))
+                    continue
+                for k in span:
+                    claimed.add(k)
+                    t = run[k][0]
+                    if kanji.search(t):   # a piece shared with a kanji word: read in that word
+                        continue
+                    r = roman(t)
+                    if r:
+                        words.append((run[k][1], run[k][2], mora(t), r))
+            i = j
+    return sorted(words)
+
+
+def song_language(model, audio, sr=16000):
+    """The language sung, from Whisper's language detection on 30 s clips at five points of
+    the song (the start is often instrumental)."""
     import whisper
 
-    log("Finding word timings with Whisper")
-    model = whisper.load_model("small.en", device="cpu")   # whisper verifies the download's sha256
-    result = model.transcribe(str(stem), word_timestamps=True, fp16=False, language="en",
+    votes = {}
+    for frac in (0.2, 0.35, 0.5, 0.65, 0.8):
+        a = int(len(audio) * frac)
+        mel = whisper.log_mel_spectrogram(whisper.pad_or_trim(audio[a:a + 30 * sr]), model.dims.n_mels)
+        _, probs = model.detect_language(mel.to(model.device))
+        for lang, p in probs.items():
+            votes[lang] = votes.get(lang, 0.0) + p
+    return max(votes, key=votes.get)
+
+
+def whisper_words(stem: Path):
+    """(language, words) from Whisper, words as (start_s, end_s, syllables, text); cached next
+    to the stem. English songs use the English-only model (better at English); others the
+    multilingual one, with Japanese written in romaji (see japanese_words)."""
+    cache = stem.with_name(stem.stem + ".whisper.json")
+    if cache.exists():
+        cached = json.loads(cache.read_text())
+        return cached["language"], [tuple(w) for w in cached["words"]]
+    import whisper
+
+    log("Finding the language and word timings with Whisper")
+    model = whisper.load_model("small", device="cpu")   # whisper verifies the download's sha256
+    audio = whisper.load_audio(str(stem))
+    lang = song_language(model, audio)
+    log(f"Sung in {whisper.tokenizer.LANGUAGES.get(lang, lang).title()}")
+    if lang == "en":
+        model = whisper.load_model("small.en", device="cpu")
+    result = model.transcribe(audio, word_timestamps=True, fp16=False, language=lang,
                               condition_on_previous_text=False)
-    words = []
-    for seg in result["segments"]:
-        for w in seg["words"]:
-            text = w["word"].strip().strip('.,!?;:"')
-            if not text:
-                continue
-            syllables = max(1, len(re.findall(r"[aeiouy]+", text.lower().rstrip("e") or text.lower())))
-            words.append((float(w["start"]), float(w["end"]), syllables, text))
-    cache.write_text(json.dumps(words))
-    return words
+    if lang == "ja":
+        words = japanese_words(result["segments"])
+    else:
+        words = []
+        for seg in result["segments"]:
+            for w in seg["words"]:
+                text = w["word"].strip().strip('.,!?;:"、。')
+                if text:
+                    words.append((float(w["start"]), float(w["end"]), syllable_count(text), text))
+    cache.write_text(json.dumps({"language": lang, "words": words}, ensure_ascii=False))
+    return lang, words
 
 
 def align_words(notes, words, dips=(), split=True, match_tol=0.3, edge=0.15, snap=0.15):
@@ -560,7 +786,6 @@ def youtube_words(stem: Path, audio: Path):
     """Words from YouTube's captions for the video the audio came from (if any), as
     (start_s, end_s, syllables, text). Uses uploaded subtitles' timing when they carry
     per-word times, otherwise the auto-generated captions. Cached next to the stem."""
-    import re
     import tempfile
 
     url_file = audio.with_suffix(".url")
@@ -589,8 +814,7 @@ def youtube_words(stem: Path, audio: Path):
     words = []
     for i, (t, text) in enumerate(starts):
         end = starts[i + 1][0] if i + 1 < len(starts) else t + 0.5
-        syllables = max(1, len(re.findall(r"[aeiouy]+", text.lower().rstrip("e") or text.lower())))
-        words.append((t, min(end, t + 2.0), syllables, text))
+        words.append((t, min(end, t + 2.0), syllable_count(text), text))
     cache.write_text(json.dumps(words))
     return words
 
@@ -600,13 +824,16 @@ def song_words(stem: Path, audio: Path):
 
     YouTube's captions (when the song came from YouTube) land closer to the sung note starts
     than Whisper's (measured on a test song: 63% vs 50% within 0.1 s), so they lead; Whisper
-    fills in words YouTube missed (nothing of YouTube's within 0.3 s).
+    fills in words YouTube missed (nothing of YouTube's within 0.3 s). Songs in other
+    languages use Whisper's words alone.
     """
     try:
-        wh = whisper_words(stem)
+        lang, wh = whisper_words(stem)
     except Exception as e:
         log(f"Whisper unavailable ({e})")
-        wh = []
+        lang, wh = "en", []
+    if lang != "en":   # the captions fetched are English ones
+        return wh
     try:
         yt = youtube_words(stem, audio)
     except Exception as e:
@@ -644,7 +871,9 @@ def transcribe_vocals_ensemble(stem: Path, words):
     y, f0, per = crepe_pitch(stem)
 
     notes = []
+    tuning = tuning_of(stem)
     for s, e, score in raw:
+        score -= tuning
         pitch = round(score)
         frac = score - pitch
         if abs(frac) > 0.3:   # GAME is unsure between two semitones: ask CREPE
@@ -661,7 +890,7 @@ def transcribe_vocals_ensemble(stem: Path, words):
     notes = fill_missed_words(notes, words, f0, per)
     # Notes that are probably not the lead singer sit out the word alignment below and come
     # back at the end marked unsure, so only the Detailed level shows them.
-    junk = wordless_junk(notes, words, db)
+    junk = wordless_junk(notes, words, db, f0, per)
     unsure = [n for i, n in enumerate(notes) if i in junk]
     notes = [n for i, n in enumerate(notes) if i not in junk]
     if unsure:
@@ -702,10 +931,15 @@ def transcribe_vocals_ensemble(stem: Path, words):
         i = j + 1
     for n in unsure:
         n[4] = False
-    junk = {id(n) for n in unsure}
-    notes = sorted(notes + unsure)
+    for n in unsure:
+        n[3] = 0.0   # still marked if it's cut up below
+    notes = split_reattacks(trim_ghosts(sorted(notes + unsure), db), db)
+    fixed = correct_pitches(notes, f0, per)
+    if fixed:
+        log(f"Corrected the pitch of {len(fixed)} notes to the one clearly being sung")
     for n, c in zip(notes, note_confidence(notes, f0, per, db)):
-        n[3] = min(c, 0.2) if id(n) in junk else c   # strength field = confidence
+        n[3] = min(c, 0.2) if n[3] == 0.0 else c   # strength field = confidence
+    fix_unsure_octaves(notes, f0, per)
     return [tuple(n) for n in notes]
 
 
@@ -893,12 +1127,20 @@ def fill_missed_words(notes, words, f0, per, hop=0.01, min_gap=0.3, voiced=0.5):
     return sorted(notes + added)
 
 
-def wordless_junk(notes, words, db, hop=0.01, phrase_gap=0.6, quieter=5.0):
+def wordless_junk(notes, words, db, f0, per, hop=0.01, phrase_gap=0.6, quieter=5.0, faint=14.0):
     """Indices of notes that are probably not the lead singer: in a song with lyrics, phrases
     with no words that are clearly quieter than the singing (backing vocals or another
     instrument bleeding into the vocal track), and single notes over an octave from both
-    neighbours (separation artefacts)."""
+    neighbours (separation artefacts). A quiet phrase that's steadily sung on its notes stays
+    unless it's `faint`: intros and "ooh"s are often sung softly, and lyrics miss them."""
     import numpy as np
+
+    midi = np.where((per > 0.5) & (f0 > 0), 69 + 12 * np.log2(np.maximum(f0, 1) / 440), np.nan)
+
+    def in_tune(group):
+        """Share of these notes' time that the voice is on their pitch."""
+        on = [np.abs(midi[int(notes[i][0] / hop):int(notes[i][1] / hop)] - notes[i][2]) < 0.75 for i in group]
+        return float(np.mean(np.concatenate(on))) if sum(map(len, on)) else 0.0
 
     if not words or not notes:
         return set()
@@ -915,7 +1157,8 @@ def wordless_junk(notes, words, db, hop=0.01, phrase_gap=0.6, quieter=5.0):
     junk = set()
     for ph in phrases:
         s, e = notes[ph[0]][0], notes[ph[-1]][1]
-        if not any(s - 0.3 <= w[0] <= e for w in words) and level(s, e) < sung - quieter:
+        if not any(s - 0.3 <= w[0] <= e for w in words) and level(s, e) < sung - quieter \
+                and (level(s, e) < sung - faint or in_tune(ph) < 0.6):
             junk.update(ph)
             continue
         for j, i in enumerate(ph):
@@ -925,11 +1168,217 @@ def wordless_junk(notes, words, db, hop=0.01, phrase_gap=0.6, quieter=5.0):
     return junk
 
 
+def correct_pitches(notes, f0, per, hop=0.01, off=0.7, share=0.6):
+    """Where the voice holds a clear, steady pitch that isn't the one GAME wrote, write the one
+    that's sung. Slides (no steady pitch) keep GAME's reading, which hears where they're heading,
+    and so do octave differences, where CREPE is as likely to be the one that's wrong.
+    Changes `notes` (lists) in place; returns the indices changed."""
+    import numpy as np
+
+    midi = np.where((per > 0.5) & (f0 > 0), 69 + 12 * np.log2(np.maximum(f0, 1) / 440), np.nan)
+    changed = []
+    for i, n in enumerate(notes):
+        a, b = int(round(n[0] / hop)), int(round(n[1] / hop))
+        seg = midi[max(a + (b - a) // 3, 0):b - (b - a) // 10]   # past any scoop into the note
+        heard = seg[~np.isnan(seg)]
+        if len(heard) < 5 or len(heard) < 0.6 * len(seg):
+            continue
+        centre = float(np.median(heard))
+        if np.mean(np.abs(heard - centre) < 0.5) >= share and off < abs(centre - n[2]) < 11:
+            n[2] = int(round(centre))
+            changed.append(i)
+    return changed
+
+
+SUNG_HOP = 0.01
+
+
+def sung_track(f0, per, offset, hop=0.01):
+    """The sung pitch every SUNG_HOP seconds from bar 1 (MIDI, None where nobody's singing),
+    kept in the sidecar so written notes can be checked against it (see match_sung)."""
+    import numpy as np
+
+    t = np.arange(max(offset, 0) if offset >= 0 else 0, len(f0) * hop, SUNG_HOP)
+    i = np.minimum(np.round(t / hop).astype(int), len(f0) - 1)
+    lead = [None] * int(round(max(-offset, 0) / SUNG_HOP))   # bar 1 before the recording starts
+    return lead + [round(float(69 + 12 * np.log2(f0[j] / 440)), 1) if per[j] > 0.5 and f0[j] > 0 else None
+                   for j in i]
+
+
+def match_sung(events, sung, bpm, notes=(), share=0.4, near=0.5):
+    """Last check of a written line: rounding the rhythm (or splitting a note for a word) can
+    leave a note over a different pitch than the one it came from. Where the voice spends most
+    of a note's written length on another pitch, write that one. A slide with no main pitch
+    keeps its note (where the slide lands), and so do octave differences (see correct_pitches).
+    `near` is half a semitone, so a note over two pitches gets one of them, never the one between.
+    A note that was sung on its pitch at its own time (`notes`) stays: only its rhythm is rounded."""
+    import numpy as np
+
+    beat = 60.0 / bpm
+    for e in events:
+        a, b = float(Fraction(e["q"])) * beat, float(Fraction(e["q"]) + Fraction(e["d"])) * beat
+        heard = np.array([x for x in sung[int(round(a / SUNG_HOP)):int(round(b / SUNG_HOP))] if x is not None])
+        if len(heard) < 3:
+            continue
+        on = lambda p: float(np.mean(np.abs(heard - p) < near))
+        own = next((n for n in notes if n[2] == e["p"][0] and abs(n[0] - a) < 0.12
+                    and n[1] - n[0] > 0.5 * (b - a)), None)
+        if own:
+            there = [x for x in sung[int(round(own[0] / SUNG_HOP)):int(round(own[1] / SUNG_HOP))] if x is not None]
+            if len(there) >= 3 and np.mean(np.abs(np.array(there) - own[2]) < near) >= share:
+                continue
+        best = max({int(round(x)) for x in heard}, key=lambda p: (on(p), -abs(float(np.median(heard)) - p)))
+        if best != e["p"][0] and on(best) >= share and on(best) > on(e["p"][0]) + 0.15 \
+                and abs(best - e["p"][0]) < 11:
+            e["p"] = [best]
+            if e.get("grace") == best:   # it was a scoop from the pitch that's now the note
+                del e["grace"]
+    return events
+
+
+def own_chromatics(notes, sung, keys, bpm, share=0.02, least=4, exact=0.3):
+    """Out-of-key pitch classes a song really uses (a blue note, a borrowed chord's): sung in
+    tune at least `least` times and for `share` of the singing."""
+    import numpy as np
+
+    times, length = {}, {}
+    total = sum(n[1] - n[0] for n in notes) or 1.0
+    for n in notes:
+        if n[2] % 12 in key_scale(keys.at_q(n[0] * bpm / 60)):
+            continue
+        heard = [x for x in sung[int(n[0] / SUNG_HOP):int(n[1] / SUNG_HOP)] if x is not None]
+        if len(heard) >= 5 and abs(float(np.median(heard)) - n[2]) <= exact:
+            times[n[2] % 12] = times.get(n[2] % 12, 0) + 1
+            length[n[2] % 12] = length.get(n[2] % 12, 0.0) + n[1] - n[0]
+    return {p for p in times if times[p] >= least and length[p] >= share * total}
+
+
+def settle_in_key(events, sung, bpm, keys, chords=None, own=(), steady=0.3, held=0.3, exact=0.2):
+    """A singer a little flat, or passing through on a slide, lands between two semitones, and
+    the nearer one can be outside the key. Such a note keeps its out-of-key pitch only if it's
+    held steadily there (`held` seconds, mostly within `steady` semitones), sung exactly on it
+    (within `exact`) or belongs to the chord,
+    or if the song uses that note regularly (`own`, see own_chromatics);
+    otherwise it goes to the scale note next to it that's nearest to what's sung."""
+    import numpy as np
+
+    beat = 60.0 / bpm
+    in_chord = chord_chroma(chords) >= 0.5 if chords else []   # (beats, pitch classes)
+    for i, e in enumerate(events):
+        q, p = Fraction(e["q"]), e["p"][0]
+        scale = key_scale(keys.at_q(float(q)))
+        if p % 12 in scale or p % 12 in own:
+            continue
+        a, b = float(q) * beat, float(q + Fraction(e["d"])) * beat
+        heard = np.array([x for x in sung[int(round(a / SUNG_HOP)):int(round(b / SUNG_HOP))]
+                          if x is not None and abs(x - p) < 3])
+        if len(heard) >= held / SUNG_HOP and np.mean(np.abs(heard - p) < steady) >= 0.5:
+            continue
+        if len(heard) >= 8 and np.mean(np.abs(heard - p) < exact) >= 0.6:   # short, but dead on it
+            continue
+        if int(q) < len(in_chord) and in_chord[int(q)][p % 12]:
+            continue
+        centre = float(np.median(heard)) if len(heard) >= 3 else p
+        around = [events[j]["p"][0] for j in (i - 1, i + 1) if 0 <= j < len(events)] or [p]
+        near = sum(around) / len(around)
+        e["p"] = [min((x for x in (p - 1, p + 1) if x % 12 in scale),
+                      key=lambda x: abs(x - centre) + 0.15 * abs(x - near), default=p)]
+        if e.get("grace") == e["p"][0]:
+            del e["grace"]
+    return events
+
+
+def split_reattacks(notes, db, hop=0.01, dip=8.0, edge=0.12, near=12):
+    """The same note sung twice can come out as one. Split a note where the voice clearly drops
+    (`dip` dB) and comes back; shallower dips are mostly not new notes."""
+    out = []
+    for n in notes:
+        start = n[0]
+        for i in range(int((n[0] + edge) / hop), int((n[1] - edge) / hop)):
+            if i - near < 0 or i + near >= len(db) or i * hop - start < edge or db[i] > db[i - 5:i + 6].min():
+                continue
+            if min(db[i - near:i].max(), db[i + 1:i + 1 + near].max()) - db[i] >= dip:
+                out.append([start, i * hop, *n[2:]] if start == n[0] else [start, i * hop, n[2], n[3], False])
+                start = i * hop
+        out.append(n if start == n[0] else [start, n[1], n[2], n[3], False])
+    return out
+
+
+def trim_ghosts(notes, db, hop=0.01, floor=30.0, min_len=0.08):
+    """Cut notes (lists) down to where there's sound: GAME can hold one through a pause. Notes
+    more than half near-silent keep their longest audible stretch, or go if there isn't one."""
+    import numpy as np
+
+    loud = db > np.percentile(db, 95) - floor
+    out = []
+    for n in notes:
+        a, b = int(round(n[0] / hop)), int(round(n[1] / hop))
+        part = loud[a:b]
+        if len(part) and part.mean() < 0.5:
+            edges = np.flatnonzero(np.diff(np.r_[0, part.astype(int), 0]))
+            start, end = max(zip(edges[::2], edges[1::2]), key=lambda x: x[1] - x[0], default=(0, 0))
+            if (end - start) * hop < min_len:
+                continue
+            n[0], n[1] = (a + start) * hop, (a + end) * hop
+        out.append(n)
+    return out
+
+
+def fix_unsure_octaves(notes, f0, per, unsure=0.3, hop=0.01):
+    """An unsure note an octave from both its neighbours is the tracker slipping an octave; so is
+    one where the voice steadily holds the same note an octave away, near a neighbour."""
+    import numpy as np
+
+    midi = np.where((per > 0.5) & (f0 > 0), 69 + 12 * np.log2(np.maximum(f0, 1) / 440), np.nan)
+    for i, n in enumerate(notes):
+        heard = midi[int(n[0] / hop):int(n[1] / hop)]
+        heard = heard[~np.isnan(heard)]
+        for shift in (12, -12):
+            if n[3] < unsure and len(heard) >= 8 and np.mean(np.abs(heard - n[2] - shift) < 0.6) >= 0.7 \
+                    and any(abs(n[2] + shift - m[2]) <= 5 for m in notes[max(i - 1, 0):i + 2] if m is not n):
+                n[2] += shift
+                break
+    for i in range(1, len(notes) - 1):
+        n, a, b = notes[i], notes[i - 1][2], notes[i + 1][2]
+        for shift in (12, -12):
+            if n[3] < unsure and abs(n[2] - a) >= 9 and abs(n[2] - b) >= 9 \
+                    and abs(n[2] + shift - a) <= 5 and abs(n[2] + shift - b) <= 5:
+                n[2] += shift
+                break
+
+
+def recheck_pitches(sidecar_path: Path) -> int:
+    """Apply correct_pitches to a song transcribed before it existed. Returns notes changed."""
+    import librosa
+    import numpy as np
+
+    info = json.loads(sidecar_path.read_text())
+    if info["part"] != "vocals" or not info.get("scored"):
+        return 0
+    y, f0, per = crepe_pitch(Path(info["stem"]))
+    db = 20 * np.log10(librosa.feature.rms(y=y, frame_length=1024, hop_length=160)[0] + 1e-9)
+    off = info["audio_offset"]
+    notes = trim_ghosts([[n[0] + off, n[1] + off, *n[2:]] for n in info["notes"]], db)
+    changed = correct_pitches(notes, f0, per)
+    sure = note_confidence(notes, f0, per, db)
+    for i in changed:
+        notes[i][3] = sure[i]
+    fix_unsure_octaves(notes, f0, per)
+    info["notes"] = [[max(n[0] - off, 0), max(n[1] - off, 0), *n[2:]] for n in notes]
+    info["sung"] = sung_track(f0, per, off)
+    sidecar_path.write_text(json.dumps(info))
+    save_originals(sidecar_path)
+    return len(changed)
+
+
 def note_confidence(notes, f0, per, db, hop=0.01):
     """How sure we are of each note, 0-1, from what CREPE hears in its middle (edges are
-    attacks and slides): is it sung (voiced), on this pitch (median within a third of a
-    semitone), and held there (steady)? Very short notes and notes much quieter than the
-    singing count for less."""
+    attacks and slides): is it sung (voiced), on this pitch (median within half a semitone,
+    fading out by 1.5), and held there (steady: within 1.25 semitones, which wide vibrato
+    stays inside)? A note scooped into is judged by its second half too, where the scoop has
+    landed. Very short notes and notes much quieter than the singing count for less. (Seen:
+    a held note with wide vibrato, and a scooped one, both clearly sung and right in GAME,
+    scored 0 when only the whole note's median within a third of a semitone counted.)"""
     import numpy as np
 
     midi = np.where((per > 0.45) & (f0 > 0), 69 + 12 * np.log2(np.maximum(f0, 1) / 440), np.nan)
@@ -946,22 +1395,97 @@ def note_confidence(notes, f0, per, db, hop=0.01):
             out.append(0.0)
             continue
         voiced = clip(len(heard) / len(seg) / 0.6)
-        on_pitch = clip(1 - (abs(float(np.median(heard)) - p) - 0.3) / 0.5)
-        steady = float(np.mean(np.abs(heard - p) < 0.75))
+        tail = heard[len(heard) // 2:]
+        dev = abs(float(np.median(heard)) - p)
+        if len(tail) >= 2:
+            dev = min(dev, abs(float(np.median(tail)) - p))
+        on_pitch = clip(1 - (dev - 0.5) / 1.0)
+        steady = max(float(np.mean(np.abs(heard - p) < 1.25)),
+                     float(np.mean(np.abs(tail - p) < 0.75)) if len(tail) else 0.0)
         length = clip((e - s - 0.06) / 0.09)
         loud = clip(1 - (sung - lvl - 3) / 9)
         out.append(round(min(voiced * on_pitch * steady, length, loud) ** 0.5, 3))
     return out
 
 
-def snap_to_key(notes, k, max_len):
+def key_scale(k, t=0.0):
+    """Pitch classes of the key at `t` seconds (`k`: a music21 Key, or a KeyMap)."""
+    k = k.at(t) if isinstance(k, KeyMap) else k
+    return {p.pitchClass for p in k.getScale().getPitches()}
+
+
+class Meter:
+    """A song's bars: `time_sig` from bar 1, changing to another at each of `changes`
+    [(q, "2/4")] (quarter notes; a change applies from the first bar line at or after its q).
+    A song can add or drop beats between sections (a 2/4 bar before a chorus), which is
+    written as a time signature change for that bar."""
+
+    def __init__(self, time_sig, changes=()):
+        from fractions import Fraction
+        self.time_sig = time_sig
+        self.changes = sorted((Fraction(q), ts) for q, ts in changes or ())
+
+    @staticmethod
+    def bar_length(ts):
+        from fractions import Fraction
+        n, d = map(int, ts.split("/"))
+        return Fraction(4 * n, d)
+
+    def bars(self, end):
+        """[(start, length, time signature)] of every bar until one reaches `end` (at least one)."""
+        out, q, ts, pending = [], 0, self.time_sig, list(self.changes)
+        while not out or q < end:
+            while pending and pending[0][0] <= q:
+                ts = pending.pop(0)[1]
+            length = self.bar_length(ts)
+            out.append((q, length, ts))
+            q += length
+        return out
+
+    def end(self, q):
+        """Where the bar holding `q` ends (`q` itself if it's a bar line, but at least one bar)."""
+        start, length, _ = self.bars(q)[-1]
+        return max(start + length if start < q else start, self.bars(0)[0][1])
+
+    def index(self, q, bars=None):
+        """Which bar (from 0) `q` falls in."""
+        import bisect
+        bars = bars or self.bars(q + 1)
+        return max(bisect.bisect_right([b[0] for b in bars], q) - 1, 0)
+
+    def signatures(self, end):
+        """[(bar start, time signature)] wherever the signature differs from the bar before."""
+        out = []
+        for start, _, ts in self.bars(end):
+            if start < end and (not out or out[-1][1] != ts):
+                out.append((start, ts))
+        return out
+
+
+class KeyMap:
+    """A song's keys over time: [(start in quarter notes, music21 Key)], the first at 0."""
+
+    def __init__(self, keys, bpm):
+        self.keys, self.bpm = keys, bpm
+
+    def at_q(self, q):
+        return [k for s, k in self.keys if s <= q + 1e-6][-1]
+
+    def at(self, t):
+        """The key at `t` seconds from bar 1."""
+        return self.at_q(t * self.bpm / 60)
+
+
+def snap_to_key(notes, k, max_len, trust=None):
     """Move out-of-key notes shorter than `max_len` to the neighbouring in-key semitone
-    that's closest to the surrounding melody (bends pass through these chromatic pitches)."""
-    scale = {p.pitchClass for p in k.getScale().getPitches()}
+    that's closest to the surrounding melody (bends pass through these chromatic pitches).
+    Notes with a confidence of `trust` or more stay: songs do leave their key, and moving a
+    note that's really sung makes it clash with the recording."""
     out = []
     for i, n in enumerate(notes):
         s, e, p, *rest = n
-        if p % 12 not in scale and e - s < max_len:
+        scale = key_scale(k, s)
+        if p % 12 not in scale and e - s < max_len and (trust is None or rest[0] < trust):
             around = [notes[j][2] for j in (i - 1, i + 1) if 0 <= j < len(notes)] or [p]
             target = sum(around) / len(around)
             options = [q for q in (p - 1, p + 1, p - 2, p + 2) if q % 12 in scale]
@@ -1052,6 +1576,132 @@ def sure_notes(notes, min_conf=SURE):
     return [tuple(n) for n in out]
 
 
+RUN_NOTE = 0.13   # seconds: a slurred note shorter than this, between two others, is passed
+                  # through in a run; longer ones are heard as notes of their own
+
+
+def join_held(notes):
+    """A slurred note on the pitch already sounding, with no new word, is that note held on."""
+    out = []
+    for n in notes:
+        if out and n[4] and not n[5] and n[2] == out[-1][2] and n[0] - out[-1][1] < 0.06:
+            out[-1] = (out[-1][0], n[1], *out[-1][2:])
+        else:
+            out.append(n)
+    return out
+
+
+def turning_points(pitches):
+    """Indices of the first and last of a line of pitches and every local top and bottom."""
+    return [i for i in range(len(pitches)) if i in (0, len(pitches) - 1)
+            or (pitches[i] - pitches[i - 1]) * (pitches[i + 1] - pitches[i]) < 0]
+
+
+def shorten_runs(notes):
+    """Write a vocal run the way a player reads one: its tops and bottoms, with a glissando
+    where it runs straight through other notes; a run that wiggles keeps every turn.
+    A run is 3+ slurred notes with nothing but quick ones between its first and last.
+    Returns (notes, [(start_s, pitch, next_pitch)] for each glissando)."""
+    out, slides, i = [], [], 0
+    while i < len(notes):
+        j = i   # the last note of a run starting at i
+        while j + 1 < len(notes) and notes[j + 1][4] and not notes[j + 1][5] \
+                and notes[j + 1][0] - notes[j][1] < 0.06 \
+                and (j == i or notes[j][1] - notes[j][0] <= RUN_NOTE):
+            j += 1
+        # The first note may be held, but then the run has to leave it quickly.
+        if j - i < 2:
+            out.append(notes[i])
+            i += 1
+            continue
+        line = []   # repeats of one pitch are one step of the run
+        for n in map(list, notes[i:j + 1]):
+            if line and line[-1][2] == n[2]:
+                line[-1][1] = n[1]
+            else:
+                line.append(n)
+        keep = turning_points([n[2] for n in line])
+        for a, b in zip(keep, keep[1:]):
+            line[a][1] = line[b][0]
+            if b - a > 1:
+                slides.append((line[a][0], line[a][2], line[b][2]))
+        out.extend(tuple(line[x]) for x in keep[:-1])
+        # The landing note can start another run.
+        notes = notes[:j] + [tuple(line[keep[-1]])] + notes[j + 1:]
+        i = j
+        if j + 1 >= len(notes) or not notes[j + 1][4]:
+            out.append(notes[j])
+            i = j + 1
+    return out, slides
+
+
+def mark_slides(events, slides, bpm):
+    """Put the glissandos from shorten_runs on the written notes. Returns the ids of the notes
+    they touch."""
+    beat, touched = 60.0 / bpm, set()
+    for start, p, to in slides:
+        for a, b in zip(events, events[1:]):
+            if a["p"] == [p] and b["p"] == [to] and abs(float(Fraction(a["q"])) - start / beat) < 0.3 \
+                    and Fraction(a["q"]) + Fraction(a["d"]) == Fraction(b["q"]):
+                a["gliss"] = True
+                touched |= {id(a), id(b)}
+                break
+    return touched
+
+
+def split_slides(events, sung, bpm, skip=(), min_leap=3, prominence=2.0):
+    """A run too fast to have been heard as notes is one written note over a voice that never
+    settles. Write its tops and bottoms instead, joined by glissandos, on 16ths."""
+    import numpy as np
+    from scipy.ndimage import median_filter
+
+    beat, out = 60.0 / bpm, []
+    for e in events:
+        q, d = Fraction(e["q"]), Fraction(e["d"])
+        out.append(e)
+        if float(d) * beat < 0.3:   # no time for a run: it's one note
+            continue
+        if id(e) in skip or d < Fraction(1, 2) or d > 2 or (q * 4).denominator != 1 or (d * 4).denominator != 1:
+            continue
+        a = int(round(float(q) * beat / SUNG_HOP))
+        span = sung[a:a + int(round(float(d) * beat / SUNG_HOP))]
+        x = np.array([np.nan if v is None else v for v in span], dtype=float)
+        if len(x) < 10 or np.isnan(x).mean() > 0.2:
+            continue
+        ok = np.flatnonzero(~np.isnan(x))
+        # (The filter also flattens a flick up or down too quick to hear as a note.)
+        x = median_filter(np.interp(np.arange(len(x)), ok, x[ok]), 13, mode="nearest")
+        if np.abs(np.diff(x)).max() > 3:   # a jump, not a slide (or the tracker slipping an octave)
+            continue
+        if max(np.mean(np.abs(x - p) < 0.8) for p in range(int(x.min()), int(x.max()) + 2)) >= 0.5:
+            continue   # it does settle: that's its note
+        # Turning points at least `prominence` semitones apart.
+        turns, way = [0], 0
+        for t in range(1, len(x)):
+            if way == 0:
+                if abs(x[t] - x[0]) >= prominence:
+                    way = 1 if x[t] > x[0] else -1
+                    turns.append(t)
+            elif (x[t] - x[turns[-1]]) * way >= 0:
+                turns[-1] = t
+            elif (x[turns[-1]] - x[t]) * way >= prominence:
+                way = -way
+                turns.append(t)
+        ps = [int(round(x[t])) for t in turns]
+        slots = [Fraction(round(float(t * SUNG_HOP / beat) * 4), 4) for t in turns]
+        slots[-1] = min(slots[-1], d - Fraction(1, 4))   # the landing needs a note of its own
+        if len(turns) < 2 or max(abs(m - n) for m, n in zip(ps, ps[1:])) < min_leap \
+                or any(m >= n for m, n in zip(slots, slots[1:])):
+            continue
+        ends = slots[1:] + [d]
+        e.pop("grace", None)
+        e.update(p=[ps[0]], d=_frac(ends[0]), gliss=True)
+        for n, (p, s0, s1) in enumerate(zip(ps[1:], slots[1:], ends[1:]), 1):
+            out.append({"q": _frac(q + s0), "d": _frac(s1 - s0), "p": [p], "slur": True,
+                        **({"gliss": True} if n < len(ps) - 1 else {})})
+    return out
+
+
 def simplify(notes, detail, k, bpm, scored=True):
     """Apply a detail level (see DETAIL_LEVELS) to a monophonic line of
     (start, end, pitch, confidence, connected, lyric, grace). Without confidence scores
@@ -1063,15 +1713,66 @@ def simplify(notes, detail, k, bpm, scored=True):
         notes = sure_notes(notes)
     if detail == "balanced" and scored:
         # Short out-of-key notes are almost always a slide passing through, not a melody note.
-        return snap_to_key(notes, k, max_len=0.75 * 60 / bpm)
+        return snap_to_key(notes, k, max_len=0.75 * 60 / bpm, trust=SURE)
     if detail == "balanced":
         texts = {n[0]: n[5] for n in notes if n[5]}
         return [(*n, texts.get(n[0]), None) for n in collapse_syllables(
             [n[:5] for n in notes], k, bpm, hold_beats=0.75, snap_all=False, run_steps=True)]
-    texts = {n[0]: n[5] for n in notes if n[5]}
-    # A word always starts a new syllable, so each word keeps its first note's start.
-    return [(*n, texts.get(n[0]), None)
-            for n in collapse_syllables([n[:5] for n in notes], k, bpm, hold_beats=2, snap_all=True)]
+    notes = snap_to_key(notes, k, max_len=0.5 * 60 / bpm, trust=SURE if scored else None)
+    return simple_tune(notes, bpm)
+
+
+def simple_tune(notes, bpm, slot=0.5, change=0.5):
+    """The plainest line that still follows the tune: on an 8th-note grid, a smoothed best path
+    (Viterbi) picks the pitch sung for most of each slot, where every change of note has a price.
+    Passing notes, wobbles and quick syllables fold into the longer notes around them, and what's
+    written is always a pitch that's really sung there. Repeated syllables on one pitch become
+    one note, up to a new attack a beat or more later; words sharing a note are written together."""
+    import numpy as np
+
+    if not notes:
+        return []
+    if bpm > 155:   # 8ths go by too fast to be simple: quarters
+        slot *= 2
+    step = slot * 60 / bpm
+    n_slots = int(np.ceil(max(n[1] for n in notes) / step)) + 1
+    pitches = sorted({n[2] for n in notes})
+    row = {p: i for i, p in enumerate(pitches)}
+    REST = len(pitches)
+    held = np.zeros((n_slots, REST + 1))   # share of each slot spent on each pitch
+    for s, e, p, *_ in notes:
+        for t in range(int(s / step), min(int(e / step) + 1, n_slots)):
+            held[t, row[p]] += max(min(e, (t + 1) * step) - max(s, t * step), 0) / step
+    held[:, REST] = np.clip(1 - held.sum(1), 0, 1)
+    score, back = held[0].copy(), []
+    for t in range(1, n_slots):
+        best = int(score.argmax())
+        moved = score[best] - change > score
+        back.append(np.where(moved, best, np.arange(REST + 1)))
+        score = np.where(moved, score[best] - change, score) + held[t]
+    path = [int(score.argmax())]
+    for b in reversed(back):
+        path.append(int(b[path[-1]]))
+    path.reverse()
+
+    # New attacks (not slurred) on a pitch that's already sounding.
+    attacks = {round(n[0] / step): n[2] for n in notes if not n[4]}
+    out = []
+    for t, i in enumerate(path):
+        if i == REST:
+            continue
+        p = pitches[i]
+        joins = out and out[-1][2] == p and out[-1][1] == t
+        if joins and not (attacks.get(t) == p and (t - out[-1][0]) * slot >= 1 and t * slot % 1 == 0):
+            out[-1][1] = t + 1
+        else:
+            out.append([t, t + 1, p])
+    result = [[a * step, b * step, p, 1.0, False, None, None] for a, b, p in out]
+    for n in notes:   # each word goes under the note sounding when it starts (or the next one)
+        if n[5] and result:
+            i = next((i for i, r in enumerate(result) if r[1] > n[0] + 0.25 * step), len(result) - 1)
+            result[i][5] = f"{result[i][5]} {n[5]}" if result[i][5] else n[5]
+    return [tuple(r) for r in result]
 
 
 def loudness_gate(stem: Path, notes, floor_db=35):
@@ -1145,7 +1846,7 @@ def analyze_rhythm(audio: Path):
 
     log("Finding the beat")
     y, sr = librosa.load(str(audio), sr=22050, mono=True)
-    tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
+    tempo, beats = librosa.beat.beat_track(y=y, sr=sr, units="time")
     bpm = float(np.atleast_1d(tempo)[0])
     while bpm < 70:
         bpm *= 2
@@ -1155,7 +1856,20 @@ def analyze_rhythm(audio: Path):
     # Where the music actually starts (skips silence/hiss at the top of a YouTube rip).
     db = 20 * np.log10(librosa.feature.rms(y=y, hop_length=512)[0] + 1e-9)
     start = float(librosa.frames_to_time(np.argmax(db > np.percentile(db, 95) - 30), sr=sr, hop_length=512))
-    return bpm, hits, start
+    return bpm, hits, start, beats
+
+
+def on_beat_phase(offset, bpm, beats):
+    """fit_grid only finds where the 8th-note lines are, so its grid can be off by half a beat
+    (seen: a song with hi-hats on every 8th came out an 8th late throughout, every note
+    syncopated). Pick whichever of the two 8th phases librosa's beat tracker lands on."""
+    import numpy as np
+
+    beat = 60.0 / bpm
+    if len(beats) < 8:
+        return offset
+    near = lambda ph: np.mean(np.abs(((np.asarray(beats) - ph) / beat + 0.5) % 1 - 0.5) < 0.15)
+    return offset + beat / 2 if near(offset + beat / 2) > near(offset) else offset
 
 
 def fit_grid(onsets, bpm, search=True):
@@ -1233,7 +1947,7 @@ def rhythm_pieces(start, dur, trip):
     return [(x, y - x) for x, y in zip(edges, edges[1:])]
 
 
-def quantize(notes, bpm, grid=0.25, mono=False, min_triplet=2):
+def quantize(notes, bpm, grid=0.25, mono=False, min_triplet=2, fine=None, clear=0.17):
     """Seconds -> quarter-note offsets (Fractions) snapped to `grid`, or to triplet thirds in
     beats that are sung in triplets (see triplet_beats; `min_triplet` is its min_notes).
 
@@ -1242,6 +1956,10 @@ def quantize(notes, bpm, grid=0.25, mono=False, min_triplet=2):
     triplet beat) instead of merging into it, so each word keeps its own note.
 
     A 7th field is a grace-note pitch, kept with the note it leads into.
+
+    With a `fine` grid (e.g. 16ths under an 8th-note `grid`), a time snaps to the fine grid only
+    when it's at least `clear` beats from the nearest `grid` line: clearly sung there, not just
+    a little early or late, so loose timing reads as 8ths rather than a page of 16ths.
 
     Returns ({start: (dur, [(pitch, amp)], connected, lyric, grace)}, triplet beats); split each
     note with rhythm_pieces before writing it."""
@@ -1261,6 +1979,9 @@ def quantize(notes, bpm, grid=0.25, mono=False, min_triplet=2):
         b = math.floor(x)
         if b in trip:
             return b + Fraction(round((x - b) * 3), 3)
+        if fine and abs(x - b - round((x - b) / grid) * grid) >= clear:
+            f = Fraction(fine).limit_denominator(64)
+            return b + round((x - b) / fine) * f
         return b + round((x - b) / grid) * g
 
     events = {}
@@ -1290,6 +2011,38 @@ def quantize(notes, bpm, grid=0.25, mono=False, min_triplet=2):
         dur, pitches, conn, lyr, gr = events[st]
         gap = starts[i + 1] - st
         events[st] = (gap if gap - dur <= g else dur, pitches, conn, lyr, gr)
+    return events, trip
+
+
+def quantize_line(notes, bpm, detail):
+    """quantize for a single line: each beat gets the plainest rhythm that fits where its notes
+    fall (see rhythm.place_notes), so three even notes in a beat are a triplet and loose timing
+    is still 8ths. Detailed follows the timing more closely."""
+    import rhythm
+
+    beat = 60.0 / bpm
+    notes = sorted(notes, key=lambda n: n[0])
+    places, trip = rhythm.place_notes([n[0] / beat for n in notes], extra=0.4 if detail == "detailed" else 1.0)
+    events, length = {}, {}
+    for (s, e, p, a, *rest), q in zip(notes, places):
+        connected, lyric, grace = (list(rest) + [None] * 3)[:3]
+        b = math.floor(e / beat)
+        step = Fraction(1, 3) if b in trip else Fraction(1, 2)
+        end = b + round((e / beat - b) / step) * step
+        if q in events:   # no room for both: the longer one's pitch, to the later one's end
+            dur, pitches, conn, lyr, gr = events[q]
+            both = [(p, a)] + pitches if e - s > length[q] else pitches + [(p, a)]
+            length[q] = max(length[q], e - s)
+            events[q] = (max(dur, end - q), both, conn, " ".join(filter(None, (lyr, lyric))) or None, gr)
+            continue
+        length[q] = e - s
+        events[q] = (max(end - q, Fraction(1, 3) if math.floor(q) in trip else Fraction(1, 4)),
+                     [(p, a)], bool(connected), lyric, grace)
+    starts = sorted(events)
+    for st, nxt in zip(starts, starts[1:]):
+        dur, *rest = events[st]
+        gap = nxt - st
+        events[st] = (gap if gap - dur <= Fraction(1, 2) else dur, *rest)
     return events, trip
 
 
@@ -1432,7 +2185,9 @@ def add_divisi(lead, harmony):
 #   {"version": 1, "part", "mono", "bpm", "title", "time_sig": "4/4", "key": ["D", "major"],
 #    "length": "336" (quarter notes, rounded up to whole bars when drawn),
 #    "staves": [[note, ...], ...] (one staff, or treble + bass for chords),
-#    "harmony": [note, ...] (optional second voice for the first staff)}
+#    "harmony": [note, ...] (optional second voice for the first staff),
+#    "chords": [{"q": "8", "c": "Bm7", "unsure": true}, ...] (optional chord symbols, concert pitch),
+#    "key_changes": [{"q": "160", "key": ["C", "minor"]}, ...] (optional, at bar starts)}
 #   note: {"q": "17/3" (start), "d": "1/3" (length), "p": [54] (MIDI pitches; several = a chord),
 #          "lyric": "word", "slur": true (slurred from the note before), "grace": 52 (a grace
 #          note's pitch), "unsure": true (drawn grey)} - all but q, d and p optional.
@@ -1445,20 +2200,567 @@ def _frac(x) -> str:
     return str(Fraction(x).limit_denominator(960))
 
 
-def detect_key(notes):
-    """Key estimate from all notes, weighted by duration (seconds)."""
-    from music21 import key, note, stream
+def detect_key(notes, chords=None):
+    """Key estimate: the major or minor key whose profile best fits how long each pitch class
+    is sung and, equally, how much of it is in the chords (per-beat probabilities, see
+    add_chords). The tune alone is thin evidence: a few notes can tip it into another key."""
+    import numpy as np
+    from music21 import key
 
-    probe = stream.Stream()
+    sung = np.zeros(12)
     for s, e, p, *_ in notes:
-        n = note.Note(p)
-        n.quarterLength = max(round((e - s) * 4) / 4, 0.25)
-        probe.append(n)
-    return probe.analyze("key") if notes else key.Key("C")
+        sung[p % 12] += max(e - s, 0)
+    if not sung.sum():
+        return key.Key("C")
+    hist = sung / sung.sum()
+    if chords:
+        chroma = chord_chroma(chords).sum(0)
+        if chroma.sum():
+            hist = hist + chroma / chroma.sum()
+    fit = [np.corrcoef(hist, np.roll(_KK[m], t))[0, 1] for m in (0, 1) for t in range(12)]
+    best = int(np.argmax(np.nan_to_num(fit)))
+    return _plain_key(key.Key(_PC_NAMES[best % 12], "major" if best < 12 else "minor"))
+
+
+# ---------------------------------------------------------------- chord symbols
+#
+# Chords are written as text in one plain spelling - root, suffix, optional "/bass": "Bb7",
+# "F#m7b5", "Ebmaj7", "C/E", "N.C." - and drawn in the chosen look's style (Jazz: "E-7",
+# "EbΔ7", "F#ø7"). parse_chord also reads the usual other ways of typing them.
+
+# suffix -> (MusicXML kind, Jazz-look text). The model's 14 qualities, then common extras.
+CHORD_KINDS = {
+    "": ("major", ""), "m": ("minor", "-"), "dim": ("diminished", "°"), "aug": ("augmented", "+"),
+    "m6": ("minor-sixth", "-6"), "6": ("major-sixth", "6"), "m7": ("minor-seventh", "-7"),
+    "mMaj7": ("major-minor", "-Δ7"), "maj7": ("major-seventh", "Δ7"), "7": ("dominant", "7"),
+    "dim7": ("diminished-seventh", "°7"), "m7b5": ("half-diminished", "ø7"),
+    "sus2": ("suspended-second", "sus2"), "sus4": ("suspended-fourth", "sus4"),
+    "9": ("dominant-ninth", "9"), "maj9": ("major-ninth", "Δ9"), "m9": ("minor-ninth", "-9"),
+    "11": ("dominant-11th", "11"), "m11": ("minor-11th", "-11"), "13": ("dominant-13th", "13"),
+    "maj13": ("major-13th", "Δ13"), "m13": ("minor-13th", "-13"), "7sus4": ("suspended-fourth", "7sus4"),
+    "6/9": ("major-sixth", "6/9"), "add9": ("major", "add9"), "7alt": ("dominant", "7alt"),
+    "7b9": ("dominant", "7b9"), "7#9": ("dominant", "7#9"), "7#11": ("dominant", "7#11"),
+    "7b13": ("dominant", "7b13"), "7#5": ("augmented-seventh", "7#5"), "7b5": ("dominant", "7b5"),
+    "maj7#11": ("major-seventh", "Δ7#11"), "aug7": ("augmented-seventh", "+7"),
+}
+MODEL_SUFFIX = {"maj": "", "min": "m", "dim": "dim", "aug": "aug", "min6": "m6", "maj6": "6",
+                "min7": "m7", "minmaj7": "mMaj7", "maj7": "maj7", "7": "7", "dim7": "dim7",
+                "hdim7": "m7b5", "sus2": "sus2", "sus4": "sus4"}
+# Other ways of typing a suffix (checked longest first, after unicode is plained out).
+_SUFFIX_ALIASES = {
+    "": "", "M": "", "maj": "", "major": "", "-": "m", "mi": "m", "min": "m", "minor": "m",
+    "o": "dim", "°": "dim", "+": "aug", "-6": "m6", "mi6": "m6", "min6": "m6", "M6": "6", "maj6": "6",
+    "-7": "m7", "mi7": "m7", "min7": "m7", "M7": "maj7", "Ma7": "maj7", "Maj7": "maj7", "^7": "maj7",
+    "^": "maj7", "Δ": "maj7", "Δ7": "maj7", "major7": "maj7", "o7": "dim7", "°7": "dim7",
+    "ø": "m7b5", "ø7": "m7b5", "-7b5": "m7b5", "mi7b5": "m7b5", "min7b5": "m7b5", "m7(b5)": "m7b5",
+    "-Δ7": "mMaj7", "-maj7": "mMaj7", "m(maj7)": "mMaj7", "mmaj7": "mMaj7", "minmaj7": "mMaj7",
+    "-^7": "mMaj7", "sus": "sus4", "7sus": "7sus4", "+7": "aug7", "7+": "aug7", "-9": "m9",
+    "Δ9": "maj9", "M9": "maj9", "-11": "m11", "Δ13": "maj13", "-13": "m13", "69": "6/9", "Δ7#11": "maj7#11",
+    "alt": "7alt",
+}
+
+
+def parse_chord(text: str):
+    """Typed chord text -> its plain spelling ("Bbm7", "C/E", "N.C."), or None if it isn't
+    one. Takes jazz shorthand (E-7, EbΔ, F#ø, C°7) and unicode accidentals."""
+    t = (text or "").strip().replace("♭", "b").replace("♯", "#").replace("△", "Δ").replace(" ", "")
+    if t.upper().replace(".", "") in ("NC", "N"):
+        return "N.C."
+    m = re.fullmatch(r"([A-Ga-g])([b#]?)(.*?)(?:/([A-Ga-g])([b#]?))?", t)
+    if not m:
+        return None
+    root = m.group(1).upper() + m.group(2)
+    suffix = m.group(3)
+    suffix = _SUFFIX_ALIASES.get(suffix, suffix)
+    if suffix not in CHORD_KINDS:
+        # Something like "7(b9,#11)": keep it as typed if it reads like chord extensions.
+        if not re.fullmatch(r"(m|maj|dim|aug|sus|add|alt|[0-9b#+()/,\-])*", suffix) or len(suffix) > 14:
+            return None
+    bass = f"/{m.group(4).upper()}{m.group(5)}" if m.group(4) else ""
+    return root + suffix + bass
+
+
+def split_chord(text: str):
+    """Plain spelling -> (root, suffix, bass or None); (None, None, None) for N.C."""
+    if text == "N.C.":
+        return None, None, None
+    m = re.fullmatch(r"([A-G][b#]?)(.*?)(?:/([A-G][b#]?))?", text)
+    return m.group(1), m.group(2), m.group(3)
+
+
+def chord_suffix_text(suffix: str, jazz: bool) -> str:
+    """How a suffix is written: as spelled, or in the Jazz look's shorthand."""
+    if not jazz:
+        return suffix
+    if suffix in CHORD_KINDS:
+        return CHORD_KINDS[suffix][1]
+    return re.sub(r"^m(?!aj)", "-", suffix).replace("maj", "Δ")
+
+
+def chord_symbol(text: str, jazz=False):
+    """Plain spelling -> a music21 ChordSymbol (or NoChord) whose kind is right for MusicXML
+    and whose shown text is the look's."""
+    from music21 import harmony
+
+    root, suffix, bass = split_chord(text)
+    if root is None:
+        nc = harmony.NoChord()
+        nc.chordKindStr = "N.C."
+        return nc
+    kind = CHORD_KINDS.get(suffix, (None,))[0]
+    if kind is None:   # an extension we don't have a kind for: the nearest plain one
+        kind = ("minor-seventh" if re.match(r"m(?!aj)", suffix) and "7" in suffix else "minor"
+                if re.match(r"m(?!aj)", suffix) else "major-seventh" if suffix.startswith("maj")
+                else "dominant" if re.match(r"[0-9]", suffix) else "major")
+    cs = harmony.ChordSymbol(root=root.replace("b", "-"), kind=kind,
+                             bass=bass.replace("b", "-") if bass else None)
+    cs.chordKindStr = chord_suffix_text(suffix, jazz)
+    return cs
+
+
+def chord_name(root_pc: int, suffix: str, k) -> str:
+    """A chord's plain spelling, its root spelled for the key `k` (a music21 Key)."""
+    from music21 import pitch as m21pitch
+
+    names = {p.pitchClass: p.name for p in k.getScale().getPitches()}
+    name = names.get(root_pc)
+    if name is None:
+        p = m21pitch.Pitch(root_pc)
+        if p.accidental and p.accidental.name in ("sharp", "flat") \
+                and (k.sharps < 0) != (p.accidental.name == "flat"):
+            p = p.getEnharmonic()
+        name = p.name
+    if len(name) > 2 or name in ("Cb", "Fb", "E#", "B#") and abs(k.sharps) < 6:
+        name = m21pitch.Pitch(root_pc).name   # no Cb/E#/double accidentals outside far keys
+    return name.replace("-", "b") + suffix
+
+
+def mix_chord_probs(audio: Path, stem: Path):
+    """BTC's chord probabilities per frame of the full mix, cached next to the stem."""
+    import numpy as np
+    import chords as btc
+
+    cache = stem.with_name("mix.chords.npy")
+    if cache.exists() and cache.stat().st_mtime >= audio.stat().st_mtime:
+        return np.load(cache)
+    log("Estimating chords")
+    probs = btc.chord_probs(audio)
+    np.save(cache, probs.astype(np.float32))
+    return probs
+
+
+def downbeat_offset(probs, offset, bpm, first=None, per_bar=4, bars=32, sure=0.4, min_changes=4):
+    """Move bar 1 to the beat (of the `per_bar` in a bar from `offset`) where the chords change most
+    often over the first `bars` bars: chords mostly change on the downbeat, while the music's
+    first sound often isn't one (a pickup, a fade-in). Only the start is used, since a song
+    can drop or add a beat between sections (a 2/4 bar before a chorus), which a single time
+    signature can't follow. If notes start (`first`, seconds) before that beat, bar 1 goes a
+    bar earlier instead, so they become a pickup rather than being cut."""
+    import chords as btc
+
+    beat = 60.0 / bpm
+    roots = []
+    for b in range(bars * per_bar):
+        a, e = int(round((offset + b * beat) / btc.FRAME_S)), int(round((offset + (b + 1) * beat) / btc.FRAME_S))
+        if e > len(probs) or a < 0:
+            break
+        mean = probs[a:max(e, a + 1)].mean(0)
+        i = int(mean.argmax())
+        roots.append(i // 14 if i < 168 and mean[i] >= sure else None)
+    changes = [0] * per_bar
+    for b in range(1, len(roots)):
+        if roots[b] is not None and roots[b - 1] is not None and roots[b] != roots[b - 1]:
+            changes[b % per_bar] += 1
+    best = max(range(per_bar), key=lambda k: changes[k])
+    if changes[best] < min_changes or changes[best] <= changes[0]:
+        return offset
+    log(f"Chords change on beat {best + 1} of the bar: moving bar 1 to there")
+    moved = offset + best * beat
+    return moved - per_bar * beat if first is not None and first < moved - 0.05 else moved
+
+
+def chord_roots(probs, offset, bpm, sure=0.4):
+    """Per beat from bar 1: the root of the chord the model is sure of (>= `sure`), else None.
+    Only the first part of each beat counts, so a chord that comes in half a beat early (pop
+    does this a lot) belongs to the beat it's pushing towards."""
+    import chords as btc
+
+    beat, out, b = 60.0 / bpm, [], 0
+    while True:
+        a, e = int(round((offset + b * beat) / btc.FRAME_S)), int(round((offset + (b + 0.6) * beat) / btc.FRAME_S))
+        if e > len(probs):
+            return out
+        mean = probs[max(a, 0):max(e, a + 1, 1)].mean(0)
+        i = int(mean.argmax())
+        out.append(i // 14 if a >= 0 and i < 168 and mean[i] >= sure else None)
+        b += 1
+
+
+def find_meter_changes(probs, offset, bpm, time_sig="4/4", switch=3.0, half=0.3, off=0.5):
+    """Bars where a song adds or drops beats, as time signature changes [(q, "2/4"), ...].
+
+    Chords mostly change on the downbeat. A smoothed best path (Viterbi) through which beat of
+    the bar is the downbeat, beat by beat: a chord change votes for its beat (and, in 4/4,
+    half as much for the beat two away, since chords often change mid-bar), and moving the
+    downbeat costs `switch`. Where it moves, the bar before the new section's first downbeat
+    (its first chord change there) is cut short (2/4, 3/4) - or, one beat short, the bar
+    before it is made a beat longer (5/4) - and the original time signature resumes after."""
+    import numpy as np
+
+    num, den = map(int, time_sig.split("/"))
+    if den != 4 or num < 2:
+        return []
+    roots = chord_roots(probs, offset, bpm)
+    n = len(roots)
+    if n < 4 * num:
+        return []
+    change = np.array([0.0] + [float(a is not None and b is not None and a != b)
+                               for a, b in zip(roots, roots[1:])])
+    vote = np.array([1.0 if k == 0 else half if num == 4 and k == 2 else -off for k in range(num)])
+    # Half a bar extra (2/4) is common in 4/4; one beat more or less is rare, so needs more.
+    move = np.array([[0.0 if i == j else switch * (2 if num == 4 and (j - i) % 2 else 1)
+                      for j in range(num)] for i in range(num)])
+    score = -move[0]
+    back = []
+    for b in range(n):
+        if b:
+            cand = score[:, None] - move   # from phase i to j
+            back.append(cand.argmax(0))
+            score = cand.max(0)
+        score = score + change[b] * vote[(b - np.arange(num)) % num]
+    path = [int(score.argmax())]
+    for bk in reversed(back):
+        path.append(int(bk[path[-1]]))
+    path.reverse()
+
+    changes, last = [], 0        # `last`: the latest bar line already fixed
+    for b in range(1, n):
+        old, new = path[b - 1], path[b]
+        if old == new:
+            continue
+        first = next((x for x in range(b, n) if change[x] and (x - new) % num == 0), b)
+        first = next(x for x in range(first, first + num) if (x - new) % num == 0)
+        bar = max(x for x in range(last, first) if (x - old) % num == 0) if any(
+            (x - old) % num == 0 for x in range(last, first)) else None
+        if bar is None:
+            continue
+        short = first - bar
+        if short >= 2:
+            changes += [(bar, f"{short}/4"), (first, time_sig)]
+        elif bar - num >= last:
+            changes += [(bar - num, f"{num + short}/4"), (first, time_sig)]
+        else:
+            continue
+        last = first
+    if changes:
+        log("Found bars that add or drop beats: " + ", ".join(
+            ts for q, ts in changes if ts != time_sig))
+    return changes
+
+
+def add_chords(sidecar_path: Path):
+    """Estimate the chords (see chords.py) under a transcribed part and store them in its
+    sidecar as per-beat probabilities: "chords": [[[label, p], ...] per beat from bar 1]."""
+    import numpy as np
+    import chords as btc
+
+    info = json.loads(sidecar_path.read_text())
+    probs = mix_chord_probs(Path(info["audio"]), Path(info["stem"]))
+    beat, off = 60.0 / info["bpm"], info["audio_offset"]
+    beats = []
+    times = info.get("beats") or [off + b * beat for b in range(int((len(probs) * btc.FRAME_S - off) / beat) + 1)]
+    for start, end in zip(times, times[1:]):
+        a, e = start / btc.FRAME_S, end / btc.FRAME_S
+        frames = probs[max(int(round(a)), 0):max(int(round(e)), int(round(a)) + 1)]
+        if not len(frames):
+            break
+        mean = frames.mean(0)
+        top = np.argsort(mean)[::-1][:8]
+        beats.append([[int(i), round(float(mean[i]), 3)] for i in top if mean[i] >= 0.005])
+    info["chords"] = beats
+    sidecar_path.write_text(json.dumps(info))
+    return len(beats)
+
+
+def _beat_matrix(beats):
+    """Stored per-beat chord probabilities -> a dense (beats, 170) array (the left-over
+    probability spread evenly)."""
+    import numpy as np
+    from chords import N_LABELS
+
+    m = np.zeros((len(beats), N_LABELS))
+    for b, top in enumerate(beats):
+        for i, p in top:
+            m[b, i] = p
+        m[b] += max(1 - m[b].sum(), 0) / N_LABELS
+    return m
+
+
+CHORD_TONES = {"maj": (0, 4, 7), "min": (0, 3, 7), "dim": (0, 3, 6), "aug": (0, 4, 8),
+               "min6": (0, 3, 7, 9), "maj6": (0, 4, 7, 9), "min7": (0, 3, 7, 10),
+               "minmaj7": (0, 3, 7, 11), "maj7": (0, 4, 7, 11), "7": (0, 4, 7, 10),
+               "dim7": (0, 3, 6, 9), "hdim7": (0, 3, 6, 10), "sus2": (0, 2, 7), "sus4": (0, 5, 7)}
+# For the Simple level: each quality folded into its plain triad.
+TRIAD_OF = {"maj": "maj", "aug": "maj", "maj6": "maj", "maj7": "maj", "7": "maj", "sus2": "maj",
+            "sus4": "maj", "min": "min", "min6": "min", "min7": "min", "minmaj7": "min",
+            "dim": "dim", "dim7": "dim", "hdim7": "dim"}
+# How each detail level writes chords: beats per chord slot, the cost (in log probability)
+# of changing chord, the extra cost of changing anywhere but the start of a bar, and below
+# what confidence Detailed greys a chord.
+CHORD_LEVELS = {"simple": dict(slot="bar", change=1.2, offbar=0.0),
+                "balanced": dict(slot="half", change=0.9, offbar=0.5),
+                "detailed": dict(slot="beat", change=0.7, offbar=0.35)}
+UNSURE_CHORD = 0.3
+
+
+def chord_events(beats, detail, meter_map, length, keys):
+    """Per-beat chord probabilities -> chord symbols for a detail level:
+    [{"q": start (quarter notes), "c": "Bm7", "unsure": True?}].
+
+    Simple: one plain triad per bar. Balanced: up to two chords a bar, a seventh's quality
+    only where the model is fairly sure of it (else the plain triad). Detailed: changes on
+    any beat, every quality the model knows, unsure ones grey. A smoothed best path
+    (Viterbi) through the chord probabilities, so chords don't flicker."""
+    import math
+    import numpy as np
+    from fractions import Fraction
+    from chords import NO_CHORD, label
+
+    if not beats:
+        return []
+    probs = _beat_matrix(beats)
+    level = CHORD_LEVELS[detail]
+    n_beats = min(len(probs), int(math.ceil(float(length))))
+    probs = probs[:n_beats]
+    # Each bar's slots: the whole bar, its halves, or its beats.
+    starts, bar_lines = [], set()
+    for start, blen, _ in meter_map.bars(n_beats):
+        start, blen = int(start), int(blen)
+        slot = {"bar": blen, "half": blen // 2 if blen % 2 == 0 and blen >= 4 else blen, "beat": 1}[level["slot"]]
+        bar_lines.add(start)
+        starts += [x for x in range(start, start + max(blen, 1), max(slot, 1)) if x < n_beats]
+    ends = starts[1:] + [n_beats]
+
+    # The labels the slots choose between (Simple: triads, with their qualities' probability).
+    names = []          # (root pc, quality) or None for no chord
+    cols = []           # per name, the label columns it adds up
+    index = {}
+    for i in range(probs.shape[1]):
+        lab = label(i)
+        if lab is None:
+            name = None
+        else:
+            name = (lab[0], TRIAD_OF[lab[1]] if detail == "simple" else lab[1])
+        if name not in index:
+            index[name] = len(names)
+            names.append(name)
+            cols.append([])
+        cols[index[name]].append(i)
+    folded = np.stack([probs[:, c].sum(1) for c in cols], axis=1)
+
+    slots = np.stack([folded[s:max(e, s + 1)].mean(0) for s, e in zip(starts, ends)])
+    ll = np.log(slots + 1e-4)
+    # Viterbi: changing chord costs `change`, more off the bar line.
+    n = len(names)
+    score, back = ll[0].copy(), []
+    for t in range(1, len(starts)):
+        cost = level["change"] + (level["offbar"] if starts[t] not in bar_lines else 0)
+        best_prev = score.argmax()
+        stay, move = score, score[best_prev] - cost
+        choose_move = move > stay
+        back.append(np.where(choose_move, best_prev, np.arange(n)))
+        score = np.maximum(stay, move) + ll[t]
+    path = [int(score.argmax())]
+    for b in reversed(back):
+        path.append(int(b[path[-1]]))
+    path.reverse()
+
+    out = []
+    for t, s in enumerate(starts):
+        name = names[path[t]]
+        if out and out[-1]["name"] == name:
+            out[-1]["slots"].append(t)
+            continue
+        out.append({"name": name, "q": s, "slots": [t]})
+    events = []
+    for seg in out:
+        name = seg["name"]
+        conf = float(np.mean([slots[t, path[t]] for t in seg["slots"]]))
+        span = sum(ends[t] - starts[t] for t in seg["slots"])
+        if name is None:
+            # Silence before the first chord needs no mark; a gap of a bar or more later is
+            # written N.C.; a short one just continues the chord before it.
+            if events and span >= meter_map.bar_length(meter_map.time_sig):
+                events.append({"q": _frac(seg["q"]), "c": "N.C."})
+            continue
+        root, quality = name
+        if detail == "balanced" and quality not in ("maj", "min"):
+            # A seventh (or 6th, sus...) only if the model gives it most of its triad's share.
+            family = [i for i, nm in enumerate(names) if nm and nm[0] == root and TRIAD_OF[nm[1]] == TRIAD_OF[quality]]
+            share = np.mean([slots[t, path[t]] / max(slots[t, family].sum(), 1e-9) for t in seg["slots"]])
+            if share < 0.45 and TRIAD_OF[quality] in ("maj", "min"):
+                quality = TRIAD_OF[quality]
+        k = keys.at_q(seg["q"]) if hasattr(keys, "at_q") else keys
+        text = chord_name(root, MODEL_SUFFIX[quality], k)
+        if events and events[-1]["c"] == text:
+            continue
+        ev = {"q": _frac(Fraction(seg["q"])), "c": text}
+        if detail == "detailed" and conf < UNSURE_CHORD:
+            ev["unsure"] = True
+        events.append(ev)
+    return events
+
+
+def chord_chroma(beats):
+    """Per-beat pitch-class weights implied by the chord probabilities: (beats, 12)."""
+    import numpy as np
+    from chords import label
+
+    probs = _beat_matrix(beats)
+    tones = np.zeros((probs.shape[1], 12))
+    for i in range(probs.shape[1]):
+        lab = label(i)
+        if lab:
+            for iv in CHORD_TONES[lab[1]]:
+                tones[i, (lab[0] + iv) % 12] = 1.0
+    return probs @ tones
+
+
+# Krumhansl-Kessler key profiles (major, minor), tonic first.
+_KK = ([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88],
+       [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
+KEY_MIN_BARS = 8      # a new key must hold at least this many bars
+KEY_CHANGE_COST = 6   # how much better (summed correlation) a new key must fit to switch
+
+
+def detect_key_changes(notes_q, chord_beats, meter_map, length, first):
+    """Where a song changes key: [(bar start in quarter notes, music21 Key)], beginning with
+    (0, `first`) - the whole-song key - when nothing changes.
+
+    `notes_q`: melody as (start, end, pitch) in quarter notes. Every bar gets a pitch-class
+    profile from its melody and chords, a few bars either side are pooled, and a smoothed best
+    path through the 24 keys (Viterbi, with a cost for changing) decides. Relative keys share
+    a key signature, so only changes of signature count, and only ones that last
+    KEY_MIN_BARS."""
+    import numpy as np
+    from music21 import key
+
+    bars = meter_map.bars(length)
+    n_bars = len(bars)
+    hist = np.zeros((n_bars, 12))
+    for s, e, p in notes_q:
+        b = meter_map.index(s, bars)
+        if 0 <= s < bars[-1][0] + bars[-1][1]:
+            hist[b, p % 12] += min(e - s, bars[b][1])
+    if chord_beats:
+        chroma = chord_chroma(chord_beats)
+        for b in range(min(len(chroma), int(bars[-1][0] + bars[-1][1]))):
+            hist[meter_map.index(b, bars)] += chroma[b]
+    if n_bars < 2 * KEY_MIN_BARS or hist.sum() == 0:
+        return [(0, first)]
+    pooled = np.stack([hist[max(i - 2, 0):i + 3].sum(0) for i in range(n_bars)])
+    profiles = np.array([np.roll(_KK[m], t) for m in (0, 1) for t in range(12)])   # 24 keys
+
+    def corr(v):
+        if v.sum() == 0:
+            return np.zeros(24)
+        a = (v - v.mean()) / (v.std() + 1e-9)
+        b = (profiles - profiles.mean(1, keepdims=True)) / profiles.std(1, keepdims=True)
+        return (b @ a) / 12
+
+    fit = np.stack([corr(v) for v in pooled])          # (bars, 24)
+    sig = []
+    for m in (0, 1):
+        for t in range(12):
+            k = key.Key(_PC_NAMES[t], "major" if m == 0 else "minor")
+            sig.append((k.sharps + 12) % 12)               # enharmonic signatures are the same
+    sig = np.array(sig)
+    same = sig[:, None] == sig[None, :]
+    # The melody alone is thin evidence (a borrowed phrase looks like a new key): ask more.
+    cost = np.where(same, 0.0, KEY_CHANGE_COST * (1 if chord_beats else 2))
+    score, back = fit[0].copy(), []
+    for t in range(1, n_bars):
+        cand = score[:, None] - cost                       # from i to j
+        back.append(cand.argmax(0))
+        score = cand.max(0) + fit[t]
+    path = [int(score.argmax())]
+    for b in reversed(back):
+        path.append(int(b[path[-1]]))
+    path.reverse()
+
+    # Sections of one signature; short ones join the section before.
+    sections = []
+    for b, k in enumerate(path):
+        if sections and sig[sections[-1][1]] == sig[k]:
+            continue
+        sections.append([b, k])
+    merged = []
+    for i, (start, k) in enumerate(sections):
+        end = sections[i + 1][0] if i + 1 < len(sections) else n_bars
+        if merged and (end - start < KEY_MIN_BARS or sig[merged[-1][1]] == sig[k]):
+            continue
+        merged.append([start, k])
+    if len(merged) < 2:
+        return [(0, first)]
+    # Pooling smears where a change happens: move each one to the bar (within a few) that best
+    # splits the old key's bars from the new key's, judged bar by bar.
+    raw = np.stack([corr(v) for v in hist])
+    for i in range(1, len(merged)):
+        a, b = merged[i - 1][1], merged[i][1]
+        lo, hi = max(merged[i - 1][0] + 1, merged[i][0] - 8), min(merged[i][0] + 4,
+                                                                   merged[i + 1][0] - 1 if i + 1 < len(merged) else n_bars - 1)
+        fa = raw[:, sig == sig[a]].max(1)
+        fb = raw[:, sig == sig[b]].max(1)
+        merged[i][0] = max(range(lo, hi + 1), key=lambda c: fa[max(lo - 4, 0):c].sum() + fb[c:hi + 4].sum())
+    # Each section's key: the better fitting of the signature's major and relative minor,
+    # over the whole section. The first one is the whole-song key's if they share a signature.
+    out = []
+    for i, (start, _) in enumerate(merged):
+        end = merged[i + 1][0] if i + 1 < len(merged) else n_bars
+        f = fit[start:end].sum(0)
+        best = int(np.argmax(np.where(sig == sig[merged[i][1]], f, -np.inf)))
+        k = key.Key(_PC_NAMES[best % 12], "major" if best < 12 else "minor")
+        if i == 0 and (first.sharps + 12) % 12 == (k.sharps + 12) % 12:
+            k = first
+        k = _plain_key(k)
+        if out and out[-1][1].sharps == k.sharps:
+            continue
+        out.append((bars[start][0], k))
+    return out if len(out) > 1 else [(0, first)]
+
+
+_PC_NAMES = ["C", "C#", "D", "E-", "E", "F", "F#", "G", "A-", "A", "B-", "B"]
+
+
+def _plain_key(k):
+    """The same key spelled with the fewer accidentals (Db major rather than C# major)."""
+    from music21 import key
+
+    if abs(k.sharps) <= 6:
+        return k
+    return key.Key(k.tonic.getEnharmonic().name, k.mode)
+
+
+def break_events(breaks, sung, bpm, detail):
+    """Written notes for the instrumental sections (marked "solo"), kept clear of the sung ones."""
+    notes = [(s, e, p, 1.0, False, None, None) for s, e, p, _ in breaks]
+    if detail == "simple":
+        quantized, _ = quantize(simple_tune(notes, bpm), bpm, 0.5, True, 3, None)
+    else:
+        quantized, _ = quantize_line(notes, bpm, detail)
+    taken = sorted((Fraction(e["q"]), Fraction(e["q"]) + Fraction(e["d"])) for e in sung if not e.get("unsure"))
+    out = []
+    for q, (dur, pitches, *_) in sorted(quantized.items()):
+        if any(a <= q < b for a, b in taken):
+            continue
+        dur = min([dur] + [a - q for a, _ in taken if a > q])
+        out.append({"q": _frac(q), "d": _frac(dur), "p": [max(pitches, key=lambda x: x[1])[0]], "solo": True})
+    return out
 
 
 def score_events(notes, part, mono, bpm, title, time_sig, detail="simple", words=None,
-                 harmony=None, graces=None, scored=False) -> dict:
+                 harmony=None, graces=None, scored=False, chords=None, time_changes=None,
+                 sung=None, breaks=None) -> dict:
     """Notes (seconds from bar 1) -> a note list (see above) at the given detail level.
 
     `words` - optional [(start_s, end_s, text)] - each start a new note (see words_to_notes)
@@ -1466,28 +2768,35 @@ def score_events(notes, part, mono, bpm, title, time_sig, detail="simple", words
     `graces` - optional [(note start_s, pitch)] scoops (see find_graces) - become grace notes,
     except at the Simple level (just the tune). `scored`: the notes' strength field is a
     confidence (see note_confidence), which decides what Balanced leaves out and Detailed
-    marks unsure."""
-    import math
-    from music21 import meter
-
-    k = detect_key([(s * bpm / 60, e * bpm / 60, p) for s, e, p, *_ in notes])
+    marks unsure. `chords` - optional per-beat chord probabilities (see add_chords) - become
+    chord symbols, and help find key changes. `time_changes` - optional [(q, "2/4")] (see
+    find_meter_changes) - bars that change time signature."""
+    meter_map = Meter(time_sig, time_changes)
+    notes_q = [(s * bpm / 60, e * bpm / 60, p) for s, e, p, *_ in notes]
+    k = detect_key(notes_q, chords)
+    song_q = max([e for _, e, _ in notes_q] + [len(chords or ())])
+    keys = KeyMap(detect_key_changes(notes_q, chords, meter_map, song_q, k), bpm)
     if mono:
         if words:
             notes = words_to_notes(notes, words)
         grace_of = {round(s, 4): p for s, p in graces or ()}
         notes = simplify([(*n[:5], n[5] if len(n) > 5 else None, grace_of.get(round(n[0], 4)))
-                          for n in notes], detail, k, bpm, scored)
+                          for n in notes], detail, keys, bpm, scored)
+    slides = []
+    if mono and scored and detail == "balanced":
+        notes, slides = shorten_runs(join_held(notes))
     staves = [notes] if mono else [
         [n for n in notes if n[2] >= 60],  # treble
         [n for n in notes if n[2] < 60],   # bass
     ]
-    grid = 0.5 if detail == "simple" else 0.25
+    # Balanced writes 8ths, with a 16th only where one is clearly sung (see quantize).
+    grid = 0.25 if detail == "detailed" else 0.5
+    fine = 0.25 if detail == "balanced" else None
     # Outside Detailed, only write triplets where 3+ notes make the rhythm worth reading.
     min_triplet = 2 if detail == "detailed" else 3
-    scale = {p.pitchClass for p in k.getScale().getPitches()}
-
-    def in_key_grace(g, main):
+    def in_key_grace(g, main, q):
         """The scale note nearest where the scoop starts, on the same side of the main note."""
+        scale = key_scale(keys.at_q(q))
         side = 1 if g > main else -1
         options = [x for x in (g, g - side, g + side) if x % 12 in scale and (x - main) * side > 0]
         return options[0] if options else g
@@ -1495,7 +2804,8 @@ def score_events(notes, part, mono, bpm, title, time_sig, detail="simple", words
     out_staves, end = [], 0
     for staff_notes in staves:
         evs = []
-        quantized, _ = quantize(staff_notes, bpm, grid, mono, min_triplet)
+        quantized, _ = quantize_line(staff_notes, bpm, detail) if mono and detail != "simple" \
+            else quantize(staff_notes, bpm, grid, mono, min_triplet, fine)
         for start, (dur, pitches, connected, lyric, grace) in sorted(quantized.items()):
             p = [max(pitches, key=lambda x: x[1])[0]] if mono else sorted({x[0] for x in pitches})
             ev = {"q": _frac(start), "d": _frac(dur), "p": p}
@@ -1504,20 +2814,42 @@ def score_events(notes, part, mono, bpm, title, time_sig, detail="simple", words
             if mono and connected:
                 ev["slur"] = True
             if mono and grace is not None:
-                ev["grace"] = in_key_grace(grace, p[0])
+                ev["grace"] = in_key_grace(grace, p[0], start)
             if scored and mono and detail == "detailed" and max(a for _, a in pitches) < SURE:
                 ev["unsure"] = True
             evs.append(ev)
             end = max(end, start + dur)
+        if mono and sung:
+            touched = mark_slides(evs, slides, bpm)
+            free = [e for e in evs if id(e) not in touched]
+            match_sung(free, sung, bpm, staff_notes)
+            if detail != "detailed":
+                settle_in_key(free, sung, bpm, keys, chords, own_chromatics(notes, sung, keys, bpm))
+            if detail == "balanced":
+                evs = split_slides(evs, sung, bpm, touched)
+        if mono and breaks:
+            solo = break_events(breaks, evs, bpm, detail)
+            at = [(Fraction(e["q"]), Fraction(e["q"]) + Fraction(e["d"])) for e in solo]
+            evs = [e for e in evs if not e.get("unsure")   # a doubtful sung note gives way to it
+                   or not any(a < Fraction(e["q"]) + Fraction(e["d"]) and Fraction(e["q"]) < b for a, b in at)]
+            evs = sorted(evs + solo, key=lambda e: Fraction(e["q"]))
+            end = max([end] + [b for _, b in at])
         out_staves.append(evs)
-    bar = meter.TimeSignature(time_sig).barDuration.quarterLength
-    length = max(math.ceil(end / bar), 1) * bar
+    length = meter_map.end(end)
 
     result = {"version": EVENTS_VERSION, "part": part, "mono": mono, "bpm": bpm, "title": title,
-              "time_sig": time_sig, "key": [k.tonic.name, k.mode], "length": _frac(length),
+              "time_sig": time_sig, "key": [keys.keys[0][1].tonic.name, keys.keys[0][1].mode],
+              "length": _frac(length),
               "staves": out_staves}
+    if meter_map.changes:
+        result["time_changes"] = [{"q": _frac(q), "time_sig": ts} for q, ts in meter_map.signatures(length)[1:]]
+    if len(keys.keys) > 1:
+        result["key_changes"] = [{"q": _frac(q), "key": [kk.tonic.name, kk.mode]} for q, kk in keys.keys[1:]
+                                 if q < length]
+    if chords:
+        result["chords"] = chord_events(chords, detail, meter_map, length, keys)
     if mono and harmony:
-        quantized, _ = quantize(snap_to_key(sorted(harmony), k, max_len=float("inf")), bpm, grid,
+        quantized, _ = quantize(snap_to_key(sorted(harmony), keys, max_len=float("inf")), bpm, grid,
                                 mono=True, min_triplet=min_triplet)
         result["harmony"] = [{"q": _frac(s), "d": _frac(min(d, length - s)),
                               "p": [max(pitches, key=lambda x: x[1])[0]]}
@@ -1539,24 +2871,42 @@ def events_triplets(events):
     return trip
 
 
-def events_score(ev: dict, lyrics=True, harmony=True):
+def events_keys(ev: dict):
+    """A note list's keys: [(start in quarter notes, music21 Key)], the first at 0."""
+    from fractions import Fraction
+    from music21 import key
+
+    return [(Fraction(0), key.Key(*ev["key"]))] + sorted(
+        (Fraction(c["q"]), key.Key(*c["key"])) for c in ev.get("key_changes") or ())
+
+
+def events_score(ev: dict, lyrics=True, harmony=True, chords=True, jazz=False, solos=True):
     """Draw a note list (see above) as a music21 Score. Every note gets the id "n<staff>-<i>"
     ("h-<i>" in the harmony voice; "-<k>" on later tied pieces, "-g" on its grace note), so the
-    viewer can tell which listed note a drawn one is."""
-    import math
+    viewer can tell which listed note a drawn one is. Chord symbols (`chords`) go above the
+    first staff, written the Jazz way with `jazz`. Without `solos`, instrumental sections are
+    left as rests."""
     from fractions import Fraction
-    from music21 import chord, clef, key, layout, metadata, meter, note, spanner, stream
+    from music21 import chord, clef, expressions, key, layout, metadata, meter, note, spanner, stream
     from music21 import pitch as m21pitch
 
-    k = key.Key(*ev["key"])
-    mono, time_sig = ev["mono"], ev["time_sig"]
-    scale_names = {p.pitchClass: p.name for p in k.getScale().getPitches()}
+    keys = events_keys(ev)
+    k = keys[0][1]
+    mono = ev["mono"]
+    meter_map = Meter(ev["time_sig"], [(c["q"], c["time_sig"]) for c in ev.get("time_changes") or ()])
+    scale_names_of = {}
 
-    def spell(midi_num):
-        """Spell from the key: scale notes as the scale names them, others sharp in sharp
-        keys and flat in flat keys. Marked as deliberate so transposing keeps the spelling
-        (music21 re-guesses spellings it considers inferred, e.g. F# up a 6th -> Eb)."""
-        name = scale_names.get(midi_num % 12)
+    def key_at(q):
+        return [kk for s, kk in keys if s <= q][-1]
+
+    def spell(midi_num, q=0):
+        """Spell from the key at `q`: scale notes as the scale names them, others sharp in
+        sharp keys and flat in flat keys. Marked as deliberate so transposing keeps the
+        spelling (music21 re-guesses spellings it considers inferred, e.g. F# up a 6th -> Eb)."""
+        k = key_at(q)
+        if k.sharps not in scale_names_of:
+            scale_names_of[k.sharps] = {p.pitchClass: p.name for p in k.getScale().getPitches()}
+        name = scale_names_of[k.sharps].get(midi_num % 12)
         if name is None:
             name = m21pitch.Pitch(midi=midi_num).name
             p = m21pitch.Pitch(name)
@@ -1565,22 +2915,21 @@ def events_score(ev: dict, lyrics=True, harmony=True):
             elif k.sharps >= 0 and p.accidental and p.accidental.name == "flat":
                 name = p.getEnharmonic().name
         p = m21pitch.Pitch(name)
-        p.octave = None
-        p.midi = midi_num   # keeps the name's letter, fixes the octave (handles Cb/B# edge cases)
+        p.octave = midi_num // 12 - 1   # setting p.midi instead would re-guess the letter
+        p.octave += round((midi_num - p.ps) / 12)   # Cb and B# belong to the next octave's number
         p.spellingIsInferred = False
         if p.accidental and p.accidental.name == "natural":
             p.accidental = None
         return p
 
-    def grace_note(midi_num):
-        n = note.Note(spell(midi_num)).getGrace()
+    def grace_note(midi_num, q):
+        n = note.Note(spell(midi_num, q)).getGrace()
         n.duration.slash = True   # a quick scoop (acciaccatura), not a melody note
         return n
 
     all_events = [e for staff in ev["staves"] for e in staff] + list(ev.get("harmony") or [])
     end = max([Fraction(e["q"]) + Fraction(e["d"]) for e in all_events] + [Fraction(ev["length"])])
-    bar = Fraction(meter.TimeSignature(time_sig).barDuration.quarterLength)
-    length = max(math.ceil(end / bar), 1) * bar
+    length = meter_map.end(end)
 
     def build(events, prefix, words=True, staff_clef=None):
         """One voice's notes as a Part, with ties where rhythm needs them, and slurs."""
@@ -1588,19 +2937,24 @@ def events_score(ev: dict, lyrics=True, harmony=True):
         # Clef, key and time go in before the bars are made, so accidentals are worked out
         # against the key signature (otherwise every sharp in the key gets written out).
         p.insert(0, staff_clef or clef.TrebleClef())
-        p.insert(0, key.KeySignature(k.sharps))
-        p.insert(0, meter.TimeSignature(time_sig))
+        for q, kk in keys:
+            if q < length:
+                p.insert(q, key.KeySignature(kk.sharps))
+        for q, ts in meter_map.signatures(length):
+            p.insert(q, meter.TimeSignature(ts))
         trip = events_triplets(events)
         slurs, group, prev_end, drawn = [], [], None, []
         for i, e in enumerate(events):
             start, dur = Fraction(e["q"]), Fraction(e["d"])
-            if dur <= 0 or not e["p"]:
+            if dur <= 0 or not e["p"] or (e.get("solo") and not solos):
                 continue
-            pitches = [spell(m) for m in sorted(e["p"])]
-            make = (lambda: note.Note(pitches[0])) if len(pitches) == 1 else (lambda: chord.Chord(pitches))
+            pitches = [spell(m, start) for m in sorted(e["p"])]
+            # Fresh pitches for each tied piece: a shared one would be transposed once per piece.
+            make = (lambda: note.Note(copy.deepcopy(pitches[0]))) if len(pitches) == 1 \
+                else (lambda: chord.Chord(copy.deepcopy(pitches)))
             pieces = tied_pieces(make, start, min(dur, length - start), trip)
             if e.get("grace") is not None:
-                g = grace_note(e["grace"])
+                g = grace_note(e["grace"], start)
                 g.id = f"{prefix}-{i}-g"
                 p.insert(start, g)
             for j, (s, el) in enumerate(pieces):
@@ -1612,18 +2966,30 @@ def events_score(ev: dict, lyrics=True, harmony=True):
                 pieces[0][1].addLyric(e["lyric"])
                 if e.get("unsure"):   # the word itself isn't in doubt
                     pieces[0][1].lyrics[0].style.color = "#000000"
+            if e.get("solo") and not (i and events[i - 1].get("solo")):
+                mark = expressions.TextExpression("Instrumental")
+                mark.placement = "above"
+                p.insert(start, mark)
             els = [el for _, el in pieces]
             drawn.append((e, els, start, start + dur))
             # Slurred notes with no rest between them form a slur.
-            if e.get("slur") and group and prev_end == start:
+            # (A glissando already joins its two notes: a slur over it would only hide the line.)
+            if e.get("slur") and group and prev_end == start and not drawn[-2][0].get("gliss"):
                 group.extend(els)
             else:
                 if len(group) > 1:
                     slurs.append(group)
-                group = els
+                group = list(els)   # a copy: `drawn` keeps each note's own pieces
             prev_end = start + dur
         if len(group) > 1:
             slurs.append(group)
+        # Glissandos: from the last written piece of a note to the first of the next.
+        for (e, els, _, end_q), (_, nxt, start_q, _) in zip(drawn, drawn[1:]):
+            if e.get("gliss") and end_q == start_q and len(els[-1].pitches) == len(nxt[0].pitches) == 1 \
+                    and els[-1].pitches[0].midi != nxt[0].pitches[0].midi:
+                line = spanner.Glissando(els[-1], nxt[0])
+                line.lineType, line.label = "solid", None
+                p.insert(0, line)
         for g in slurs:
             p.insert(0, spanner.Slur(g))
         # A word sung over several slurred notes gets an extender line to its last note
@@ -1664,6 +3030,8 @@ def events_score(ev: dict, lyrics=True, harmony=True):
         p = build(events, f"n{i}", staff_clef=clef.TrebleClef() if mono or i == 0 else clef.BassClef())
         if i == 0 and harmony and ev.get("harmony"):
             add_divisi(p, build(ev["harmony"], "h", words=False))
+        if i == 0 and chords and ev.get("chords"):
+            add_chord_symbols(p, ev["chords"], jazz)
         parts.append(p)
         score.insert(0, p)
     if len(parts) > 1:
@@ -1671,12 +3039,72 @@ def events_score(ev: dict, lyrics=True, harmony=True):
     return score
 
 
-def build_score(notes, part, mono, bpm, title, time_sig, detail="simple", words=None, lyrics=True,
-                harmony=None, graces=None, scored=False):
-    """Notes (seconds from bar 1) -> music21 Score at the given detail level (see score_events;
-    `lyrics` decides whether the words are shown)."""
-    return events_score(score_events(notes, part, mono, bpm, title, time_sig, detail, words,
-                                     harmony, graces, scored), lyrics, harmony=bool(harmony))
+def add_chord_symbols(part, chords, jazz=False):
+    """Put chord symbols into a part's bars (ids "c-<i>", in time order)."""
+    from fractions import Fraction
+    from music21 import stream
+
+    measures = list(part.getElementsByClass(stream.Measure))
+    for i, c in enumerate(chords):
+        q = Fraction(c["q"])
+        m = next((m for m in reversed(measures) if m.offset <= q), None)
+        if m is None or q >= m.offset + m.barDuration.quarterLength:
+            continue
+        try:
+            cs = chord_symbol(c["c"], jazz)
+        except Exception:
+            continue
+        cs.id = f"c-{i}"
+        if c.get("unsure"):
+            cs.style.color = UNSURE_COLOR
+        cs.writeAsChord = False
+        m.insert(q - Fraction(m.offset), cs)
+
+
+def saved_score(sidecar_path: Path, detail="simple"):
+    """The transcription as a music21 Score, from the note lists save_originals keeps."""
+    ev = json.loads((sidecar_path.parent / "originals" / f"{sidecar_path.stem}.{detail}.json").read_text())
+    return events_score(ev, lyrics=False, chords=False)
+
+
+def find_breaks(info, least=6.0, bars=3, clear=0.5):
+    """The lead line of a song's instrumental sections (intro, solo, ending), from the recording
+    without the vocals: [[start, end, midi, loudness], ...] in seconds from bar 1. Only sections
+    with no singing for `least` seconds and `bars` bars, and only where one instrument clearly
+    leads (its notes' median loudness is `clear` or more): between sung lines, or over plain
+    chords, there's no tune to write."""
+    import librosa
+    import numpy as np
+    import melody
+
+    backing = Path(info["backing"])
+    if info.get("beats") or not backing.exists():
+        return []
+    y, sr = librosa.load(str(backing), sr=22050, mono=True)
+    off, dur = info["audio_offset"], len(y) / 22050
+    sung = [n for n in info["notes"] if n[3] >= SURE or not info.get("scored")]
+    edges = [0.0, *(t + off for n in sorted(sung) for t in n[:2]), dur]
+    least = max(least, bars * int(info["time_sig"].split("/")[0]) * 60 / info["bpm"])
+    gaps = [(a, b) for a, b in zip(edges[::2], edges[1::2]) if b - a >= least]
+    if not gaps:
+        return []
+    log("Writing out the instrumental sections")
+    heard = [n[:4] for n in transcribe_basic_pitch(backing, "melody", False)]
+    line = melody.join_wobbles(melody.tidy_leaps(melody.pick_melody(heard), heard), y, sr)
+    out = []
+    for a, b in gaps:
+        part = [n for n in line if n[0] >= max(a, off) - 0.05 and n[0] < b - 0.1]
+        if len(part) >= 6 and np.median([n[3] for n in part]) >= clear:
+            out += [[max(s - off, 0), min(e, b) - off, int(p), round(float(v), 3)] for s, e, p, v in part]
+    return out
+
+
+def add_breaks(sidecar_path: Path) -> int:
+    """Find a song's instrumental sections (see find_breaks) and store them. Returns the notes."""
+    info = json.loads(sidecar_path.read_text())
+    info["breaks"] = find_breaks(info)
+    sidecar_path.write_text(json.dumps(info))
+    return len(info["breaks"])
 
 
 def save_originals(sidecar_path: Path):
@@ -1690,59 +3118,170 @@ def save_originals(sidecar_path: Path):
         ev = score_events([tuple(n) for n in info["notes"]], info["part"], info["mono"], info["bpm"],
                           info["title"], info["time_sig"], detail, words=info.get("words"),
                           harmony=info.get("harmony"), graces=info.get("graces"),
-                          scored=info.get("scored", False))
+                          scored=info.get("scored", False), chords=info.get("chords"),
+                          time_changes=info.get("time_changes"), sung=info.get("sung"), breaks=info.get("breaks"))
         (folder / f"{part}.{detail}.json").write_text(json.dumps(ev))
+
+
+def regrid(sidecar_path: Path) -> bool:
+    """Work out the tempo, bar 1 and bar changes of an already-transcribed song again, moving
+    its notes and words to match, and rewrite its files. Returns whether the grid changed."""
+    import viewer
+    import rhythm
+
+    info = json.loads(sidecar_path.read_text())
+    if info.get("beats"):   # follows a moving tempo
+        return False
+    audio, stem, old = Path(info["audio"]), Path(info["stem"]), info["audio_offset"]
+    probs = mix_chord_probs(audio, stem)
+    notes = [(n[0] + old, *n[1:]) for n in info["notes"]]
+    bpm, offset = steady_grid(audio, notes, None, probs)
+    ts = f"{rhythm.beats_per_bar(chord_roots(probs, offset, bpm))}/4"
+    offset = downbeat_offset(probs, offset, bpm, min(n[0] for n in notes), int(ts[0]))
+    changes = [list(c) for c in find_meter_changes(probs, offset, bpm, ts)]
+    before = (round(info["bpm"], 1), round(old, 2), info["time_sig"], [list(c) for c in info.get("time_changes") or []])
+    same = before == (round(bpm, 1), round(offset, 2), ts, changes)
+    d = old - offset
+    move = lambda x: [max(x[0] + d, 0), max(x[1] + d, 0), *x[2:]]
+    info.update(bpm=bpm, audio_offset=offset, time_sig=ts, time_changes=changes,
+                notes=[move(n) for n in info["notes"]], words=[move(w) for w in info.get("words") or []])
+    if info.get("breaks"):
+        info["breaks"] = [move(n) for n in info["breaks"]]
+    if info.get("harmony"):
+        info["harmony"] = [move(n) for n in info["harmony"]]
+    if info.get("graces"):
+        info["graces"] = [[round(t + d, 4), p] for t, p in info["graces"]]
+    if info.get("sung"):
+        _, f0, per = crepe_pitch(stem)
+        info["sung"] = sung_track(f0, per, offset)
+    sidecar_path.write_text(json.dumps(info))
+    add_chords(sidecar_path)
+    save_originals(sidecar_path)
+    score = saved_score(sidecar_path)
+    xml = sidecar_path.with_suffix(".musicxml")
+    score.write("musicxml", fp=str(xml))
+    sidecar_path.with_suffix(".pdf").write_bytes(viewer.render_pdf(xml.read_bytes()))
+    return not same
 
 
 # ---------------------------------------------------------------- main
 
-def process(source: str, part="vocals", bpm=None, time_sig="4/4", poly=False, harmony=False) -> Path:
+def steady_grid(audio: Path, notes, bpm=None, probs=None):
+    """(bpm, time of bar 1) for music at one tempo throughout."""
+    rough_bpm, drum_hits, music_start, beats = analyze_rhythm(audio)
+    # Too few drum hits (e.g. a ballad with no drums): fall back to the notes themselves.
+    onsets = drum_hits if len(drum_hits) >= 50 else [n[0] for n in notes]
+    import librosa
+    import rhythm
+    import chords as btc
+    y, sr = librosa.load(str(audio), sr=22050, mono=True)
+    env, fps = rhythm.bass_accents(y, sr)
+    if not bpm:
+        rough_bpm = rhythm.fix_tempo(onsets, rough_bpm, env, fps)
+    bpm, offset = fit_grid(onsets, bpm or rough_bpm, search=not bpm)
+    changes = rhythm.chord_changes(probs, btc.FRAME_S) if probs is not None else []
+    offset = rhythm.beat_phase(offset, bpm, beats, env, fps, changes)
+    # Bar 1 starts on the grid beat nearest to where the music starts. (Assumes the song
+    # opens on a downbeat - true for most songs, not for ones that open with a pickup.)
+    beat = 60.0 / bpm
+    return bpm, offset + round((music_start - offset) / beat) * beat
+
+
+def process(source: str, part="vocals", bpm=None, time_sig=None, poly=False, harmony=False) -> Path:
     """Full pipeline. Returns the MusicXML path (a PDF at concert pitch is written next to it)."""
     audio = fetch_audio(source, ROOT / "output" / "_downloads")
     out_dir = ROOT / "output" / audio.stem
     out_dir.mkdir(parents=True, exist_ok=True)
     mono = part in MONOPHONIC and not poly
 
-    stem = separate(audio, part, out_dir)
-    words = song_words(stem, audio) if part == "vocals" else []
-    notes, scored = transcribe(stem, part, mono, words)
+    tempo_beats, words = None, []
+    if part == "melody":
+        stem = whole_recording(audio, out_dir)
+        find_tuning(audio, stem)
+        (notes, tempo_beats), scored = transcribe_melody(stem, bpm), False
+    else:
+        stem = separate(audio, part, out_dir)
+        find_tuning(audio, stem)
+        words = song_words(stem, audio) if part == "vocals" else []
+        notes, scored = transcribe(stem, part, mono, words)
     if not notes:
         raise PipelineError(f"No notes detected in the {part} part.")
     notes_to_midi(notes, out_dir / f"{part}.mid")
 
-    rough_bpm, drum_hits, music_start = analyze_rhythm(audio)
-    # Too few drum hits (e.g. a ballad with no drums): fall back to the notes themselves.
-    onsets = drum_hits if len(drum_hits) >= 50 else [n[0] for n in notes]
-    bpm, offset = fit_grid(onsets, bpm or rough_bpm, search=not bpm)
-    # Bar 1 starts on the grid beat nearest to where the music starts. (Assumes the song
-    # opens on a downbeat - true for most songs, not for ones that open with a pickup.)
-    beat = 60.0 / bpm
-    offset += round((music_start - offset) / beat) * beat
+    import rhythm
+    try:
+        probs = mix_chord_probs(audio, stem)
+    except Exception as e:
+        log(f"Couldn't estimate the chords ({type(e).__name__}: {e})")
+        probs = None
+    if tempo_beats is not None:
+        import numpy as np
+        bpm = 60.0 / float(np.median(np.diff(tempo_beats)))
+        to_score, to_audio, _ = warp_to_beats(tempo_beats, bpm)
+        notes = [(to_score(s), to_score(e), *rest) for s, e, *rest in notes]
+        offset = round(notes[0][0] * bpm / 60) * 60 / bpm
+    else:
+        bpm, offset = steady_grid(audio, notes, bpm, probs)
+    time_changes, auto = [], time_sig is None
+    time_sig = time_sig or "4/4"
+    try:
+        if probs is None:
+            raise ValueError("no chords")
+        if tempo_beats is not None:
+            probs = warp_to_beats(tempo_beats, bpm, probs)[2]
+        if auto and rhythm.beats_per_bar(chord_roots(probs, offset, bpm)) == 3:
+            log("The chords change every 3 beats: writing it in 3/4")
+            time_sig = "3/4"
+        offset = downbeat_offset(probs, offset, bpm, min(n[0] for n in notes), int(time_sig.split("/")[0]))
+        if tempo_beats is None:   # where the tempo moves, a dropped beat is more likely a tracking slip
+            time_changes = find_meter_changes(probs, offset, bpm, time_sig)
+    except Exception as e:   # the music-start guess above stands, in one time signature
+        log(f"Couldn't find the downbeat from the chords ({type(e).__name__}: {e})")
     raw_notes = notes   # still in audio time, for lining the lyrics up with them
     notes = [(max(s - offset, 0), max(e - offset, 0), *rest) for s, e, *rest in notes]
+
+    # Where the tempo moves: the audio time of every beat from bar 1.
+    beat_times = None
+    if tempo_beats is not None:
+        n_beats = int(max(n[1] for n in notes) * bpm / 60) + 8
+        beat_times = [round(to_audio(offset + b * 60 / bpm), 3) for b in range(n_beats)]
+        offset = beat_times[0]
 
     # Raw notes + audio sync info, so the viewer can rebuild the score at any detail level
     # and play the original audio in time with it.
     info = {
         "part": part, "mono": mono, "bpm": bpm, "time_sig": time_sig, "title": audio.stem,
         "audio_offset": offset,   # seconds into the audio where bar 1 starts
+        "time_changes": time_changes,   # [[q, "2/4"], ...]: bars that add or drop beats
+        **({"beats": beat_times} if beat_times else {}),
         "scored": scored,         # note strengths are confidences (see note_confidence)
         "audio": str(audio), "stem": str(stem), "backing": str(stem.with_name(f"no_{part}.wav")),
         "notes": [[float(n[0]), float(n[1]), int(n[2]), float(n[3]), bool(n[4])] for n in notes],
         "words": [[max(s - offset, 0), max(e - offset, 0), text]
                   for s, e, text in align_words(raw_notes, words, split=False)[1]] if words else [],
     }
+    if part == "vocals" and scored:
+        _, f0, per = crepe_pitch(stem)
+        info["sung"] = sung_track(f0, per, offset)
     (out_dir / f"{part}.json").write_text(json.dumps(info))
+    try:
+        add_chords(out_dir / f"{part}.json")
+    except Exception as e:   # chords are a bonus: never lose the transcription over them
+        log(f"Couldn't estimate the chords ({type(e).__name__}: {e})")
     if part == "vocals" and mono:
         log(f"Found {add_graces(out_dir / f'{part}.json')} scoops to write as grace notes")
+    if part == "vocals" and mono:
+        try:
+            add_breaks(out_dir / f"{part}.json")
+        except Exception as e:   # a bonus too
+            log(f"Couldn't write the instrumental sections ({type(e).__name__}: {e})")
     if harmony and part == "vocals" and mono:
         add_harmony(out_dir / f"{part}.json")
     else:
         save_originals(out_dir / f"{part}.json")
 
     log("Building score")
-    score = build_score(notes, part, mono, bpm, audio.stem, time_sig, words=info["words"], lyrics=False,
-                        scored=scored)
+    score = saved_score(out_dir / f"{part}.json")
     k = score.recurse().getElementsByClass("KeySignature").first()
     log(f"Tempo {bpm:.0f} BPM, key signature: {viewer.key_name(k.sharps) if k else '?'}")
     xml = out_dir / f"{part}.musicxml"
@@ -1756,9 +3295,10 @@ def process(source: str, part="vocals", bpm=None, time_sig="4/4", poly=False, ha
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("source", help="audio/video file, or a link (YouTube, SoundCloud, Spotify, ...)")
-    ap.add_argument("-p", "--part", choices=PARTS, default="vocals", help="which part to transcribe (default: vocals)")
+    ap.add_argument("-p", "--part", choices=PARTS, default="vocals", help="which part to transcribe (default: vocals); "
+                    "melody: the main tune of music without vocals")
     ap.add_argument("--bpm", type=float, help="tempo override (auto-detected if omitted)")
-    ap.add_argument("--time", default="4/4", help="time signature (default: 4/4)")
+    ap.add_argument("--time", help="time signature (default: 3/4 or 4/4, whichever the chords fit)")
     ap.add_argument("--poly", action="store_true", help="allow chords even for vocals/bass")
     ap.add_argument("--harmony", action="store_true",
                     help="vocals: also transcribe the backing vocals' harmony (shown as a second voice)")

@@ -12,4 +12,5 @@ soundfile
 torchcrepe
 onnxruntime  # runs GAME (models/ downloads itself, sha256-pinned)
 openai-whisper  # word timings only
+pykakasi  # Japanese lyrics in romaji (GPL-3.0)
 pillow
