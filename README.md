@@ -157,6 +157,9 @@ clipping (YouTube's audio often peaks above full scale once decoded).
     accepted if its sha256 matches the pinned release digest. `game_slicer.py` is copied from GAME (MIT).
     It starts from random noise, so one reading differs from the next (4-9% of pitches): each
     passage is read 5 times and the readings vote. Quiet recordings are brought up to level first.
+  - **Repeats** (`repeats.py`): when a chorus or verse comes round again, what most of the other
+    times agree on settles unclear notes, such as one held note that's really two, but only
+    where the recording supports it.
   - **CREPE** pitch tracking breaks ties when GAME lands between two semitones, fills in
     words GAME skipped, and spots scoops into notes for grace notes.
   - **Word timings**: [Whisper](https://github.com/openai/whisper) (`small`) finds the language

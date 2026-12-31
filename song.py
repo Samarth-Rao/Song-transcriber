@@ -3099,6 +3099,27 @@ def find_breaks(info, least=6.0, bars=3, clear=0.5):
     return out
 
 
+def settle_repeats(sidecar_path: Path):
+    """Let a vocal line's own repeats (see repeats.py) decide its doubtful spots. Returns how many
+    notes were split and how many re-pitched."""
+    import librosa
+    import numpy as np
+    import repeats
+
+    info = json.loads(sidecar_path.read_text())
+    if not info.get("sung") or info.get("beats"):   # where the tempo moves, the two clocks differ
+        return 0, 0
+    y, _ = librosa.load(info["stem"], sr=16000)
+    db = 20 * np.log10(librosa.feature.rms(y=y, frame_length=640, hop_length=160)[0] + 1e-9)
+    skip = round(info["audio_offset"] / SUNG_HOP)
+    db = db[skip:] if skip >= 0 else np.r_[np.full(-skip, -99.0), db]
+    midi = np.array([np.nan if x is None else x for x in info["sung"]], float)
+    info["notes"], split, moved = repeats.settle(info["notes"], info["bpm"], db, midi)
+    if split or moved:
+        sidecar_path.write_text(json.dumps(info))
+    return split, moved
+
+
 def add_breaks(sidecar_path: Path) -> int:
     """Find a song's instrumental sections (see find_breaks) and store them. Returns the notes."""
     info = json.loads(sidecar_path.read_text())
@@ -3269,6 +3290,12 @@ def process(source: str, part="vocals", bpm=None, time_sig=None, poly=False, har
     except Exception as e:   # chords are a bonus: never lose the transcription over them
         log(f"Couldn't estimate the chords ({type(e).__name__}: {e})")
     if part == "vocals" and mono:
+        try:
+            split, moved = settle_repeats(out_dir / f"{part}.json")
+            if split or moved:
+                log(f"Compared the song's repeats: split {split} notes, corrected {moved}")
+        except Exception as e:   # a bonus too
+            log(f"Couldn't compare the song's repeats ({type(e).__name__}: {e})")
         log(f"Found {add_graces(out_dir / f'{part}.json')} scoops to write as grace notes")
     if part == "vocals" and mono:
         try:
